@@ -7,7 +7,7 @@ import numpy as np
 from pathlib import Path
 
 from btxrd.config import load_config
-from btxrd.constants import CLASS_NAMES
+from btxrd.datasets import get_dataset_spec
 from btxrd.training.metrics import compute_metrics
 from btxrd.training.predict import predict
 from btxrd.utils.io import write_json
@@ -23,8 +23,10 @@ def main() -> None:
     args = parser.parse_args()
     output_dir = Path(args.out)
     output_dir.mkdir(parents=True, exist_ok=True)
+    cfg = load_config(args.config, args.set, require_training_assets=False)
+    class_names = list(get_dataset_spec(cfg.get_path('data.dataset', 'btxrd')).class_names)
     frame, extras = predict(
-        load_config(args.config, args.set, require_training_assets=False),
+        cfg,
         args.checkpoint,
         args.split,
         return_extras=True,
@@ -44,8 +46,8 @@ def main() -> None:
         if 'kb_class_scores' in extras:
             payload['kb_class_scores'] = extras['kb_class_scores']
         np.savez(output_dir / f'proposition_scores_{args.split}.npz', **payload)
-    probabilities = frame[[f"p_{name}" for name in CLASS_NAMES]].to_numpy()
-    metrics = compute_metrics(frame["y_true"], frame["y_pred"], probabilities)
+    probabilities = frame[[f"p_{name}" for name in class_names]].to_numpy()
+    metrics = compute_metrics(frame["y_true"], frame["y_pred"], probabilities, class_names)
     if 'auxiliary_metrics' in extras:
         metrics['auxiliary'] = extras['auxiliary_metrics']
     write_json(output_dir / f"metrics_{args.split}.json", metrics)

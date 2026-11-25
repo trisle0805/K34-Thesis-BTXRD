@@ -7,19 +7,20 @@ import warnings
 
 import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold
-from btxrd.constants import CLASS_NAMES
+from btxrd.datasets import get_dataset_spec
 
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def make_folds(splits_csv, groups_csv, group_col, out, n_folds=5, inner_val_splits=10, seed=2026, allow_missing_groups=False, label_col='class8'):
+def make_folds(splits_csv, groups_csv, group_col, out, n_folds=5, inner_val_splits=10, seed=2026, allow_missing_groups=False, label_col='class8', dataset='btxrd'):
+    class_names = list(get_dataset_spec(dataset).class_names)
     frame = pd.read_csv(splits_csv, dtype={'image_id': str})[['image_id', label_col]].rename(columns={label_col: 'class8'})
     groups = pd.read_csv(groups_csv, dtype={'image_id': str})[['image_id', group_col]].rename(columns={group_col: 'group_id'})
     if frame.isna().any().any() or frame.image_id.duplicated().any() or groups.image_id.duplicated().any():
         raise ValueError('Input image IDs must be unique and labels non-null')
-    if not set(frame.class8) <= set(CLASS_NAMES):
+    if not set(frame.class8) <= set(class_names):
         raise ValueError('Unknown class labels')
     frame = frame.merge(groups, on='image_id', how='left', validate='one_to_one')
     missing = frame.loc[frame.group_id.isna(), 'image_id'].tolist()
@@ -43,8 +44,8 @@ def make_folds(splits_csv, groups_csv, group_col, out, n_folds=5, inner_val_spli
         no_leak = bool((frame.groupby('group_id')[col].nunique() == 1).all())
         if not no_leak:
             raise ValueError('Group leakage detected')
-        counts = pd.crosstab(frame.class8, frame[col]).reindex(index=CLASS_NAMES, columns=['train', 'val', 'test'], fill_value=0)
-        absent = [(c, s) for c in CLASS_NAMES for s in counts.columns if counts.loc[c, s] == 0]
+        counts = pd.crosstab(frame.class8, frame[col]).reindex(index=class_names, columns=['train', 'val', 'test'], fill_value=0)
+        absent = [(c, s) for c in class_names for s in counts.columns if counts.loc[c, s] == 0]
         if absent:
             message = f'Fold {k}: missing class/split combinations {absent}'
             warnings.warn(message)
@@ -67,6 +68,7 @@ def main():
     parser.add_argument('--inner-val-splits', type=int, default=10)
     parser.add_argument('--seed', type=int, default=2026)
     parser.add_argument('--label-col', default='class8')
+    parser.add_argument('--dataset', choices=('btxrd', 'mimic9'), default='btxrd')
     parser.add_argument('--allow-missing-groups', action='store_true')
     make_folds(**vars(parser.parse_args()))
 

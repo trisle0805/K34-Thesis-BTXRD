@@ -9,6 +9,8 @@ from typing import Any
 
 import yaml
 
+from btxrd.datasets import get_dataset_spec
+
 
 class Config(Mapping[str, Any]):
     """Read-only-at-the-root mapping with attribute access for nested values."""
@@ -59,6 +61,8 @@ def migrate_config(data: dict[str, Any]) -> dict[str, Any]:
     """Supply architecture/protocol defaults absent from pre-R1 checkpoints."""
     result = deepcopy(data)
     model = result['model']
+    model.setdefault('aux_image_only', False)
+    result['data'].setdefault('dataset', 'btxrd')
     model.setdefault('use_pecl', False)
     result['loss'].setdefault('class_weighting', 'csv')
     result['loss'].setdefault('pecl_weight', 0.0)
@@ -155,6 +159,10 @@ def _require_positive(name: str, value: Any, allow_zero: bool = False) -> None:
 
 def validate_config(data: dict[str, Any], schema: dict[str, Any] | None = None, *, require_training_assets: bool = True) -> None:
     """Validate schema and all locked experiment invariants."""
+    dataset = get_dataset_spec(data['data'].get('dataset', 'btxrd')).name
+    aux_image_only = data['model'].get('aux_image_only', False)
+    if not isinstance(aux_image_only, bool):
+        raise ValueError('model.aux_image_only must be a boolean')
     architecture = data['model'].get('architecture', 'legacy')
     if architecture not in {'legacy', 'pg', 'image_text_concat', 'kb_multitask'}:
         raise ValueError('Invalid model.architecture')
@@ -166,8 +174,9 @@ def validate_config(data: dict[str, Any], schema: dict[str, Any] | None = None, 
             _require_positive(f'loss.{key}', value, allow_zero=True)
             if not math.isfinite(value):
                 raise ValueError(f'Invalid loss.{key}')
-        if data['loss']['class_weighting'] != 'none' or data['text']['max_length'] != 64:
-            raise ValueError('kb_multitask requires unweighted CE and length64 text')
+        allowed_lengths = (64,) if dataset == 'btxrd' else (64, 256)
+        if data['loss']['class_weighting'] != 'none' or data['text']['max_length'] not in allowed_lengths:
+            raise ValueError(f'kb_multitask requires unweighted CE and text length in {allowed_lengths}')
         data['paths'].setdefault('location_csv', str(Path(__file__).resolve().parents[2] / 'kb/location_propositions_v1.csv'))
         data['paths'].setdefault('location_labels_csv', 'location_labels_8class.csv')
         if not data['knowledge'].get('location_query_cache') or not all(data['paths'].get(key) for key in ('location_csv', 'location_labels_csv')):
@@ -189,7 +198,8 @@ def validate_config(data: dict[str, Any], schema: dict[str, Any] | None = None, 
         if architecture in {'pg', 'kb_multitask'} and data['knowledge']['text_encoder_name'] != 'ncbi/MedCPT-Query-Encoder':
             raise ValueError('PG requires MedCPT queries')
     if schema is not None:
-        schema = _deep_merge(schema, {'model': {'architecture': 'legacy', 'pg_use_text': True},
+        schema = _deep_merge(schema, {'model': {'architecture': 'legacy', 'pg_use_text': True, 'aux_image_only': False},
+            'data': {'dataset': 'btxrd'},
             'loss': {'lit_weight': 1., 'loc_weight': 1.},
             'knowledge': {'location_query_cache': None},
             'paths': {'text_csv': None, 'text_token_cache': None, 'location_csv': None, 'location_labels_csv': None},
@@ -313,6 +323,8 @@ def load_config(
     """Load a YAML config, recursively merge bases, apply dotted overrides, and validate."""
     path = Path(path).resolve()
     data = _read_with_bases(path)
+    data['data'].setdefault('dataset', 'btxrd')
+    data['model'].setdefault('aux_image_only', False)
 
     root = path
     while True:

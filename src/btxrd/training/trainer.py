@@ -28,7 +28,7 @@ from btxrd.training.metrics import compute_metrics
 from btxrd.training.predict import _ARCHITECTURE_KEYS
 from btxrd.utils.io import environment_info, git_commit, sha256_file, write_json
 from btxrd.utils.seed import capture_rng_state, restore_rng_state, seed_everything
-from btxrd.constants import CLASS_NAMES
+from btxrd.datasets import get_dataset_spec
 from btxrd.training.optim import build_optimizer, build_scheduler
 from btxrd.config import migrate_config
 
@@ -136,16 +136,17 @@ def _prepare_run_dir(cfg) -> Path:
 
 
 def _build_model_inputs(cfg, checkpoint: dict[str, Any] | None = None):
+    spec = get_dataset_spec(cfg.get_path('data.dataset', 'btxrd'))
     if cfg.get_path('model.architecture') == 'kb_multitask':
-        from btxrd.data.locations import load_location_embeddings, LOCATION_IDS
-        kb = load_kb(cfg.paths.kb_json, cfg.knowledge.exclude_ids, CLASS_NAMES)
+        from btxrd.data.locations import load_location_embeddings
+        kb = load_kb(cfg.paths.kb_json, cfg.knowledge.exclude_ids, list(spec.class_names))
         literature = load_text_embeddings(cfg.paths.text_embedding_cache, kb, cfg.knowledge.text_encoder_name)
-        if len(kb.ids) != 65:
+        if spec.name == 'btxrd' and len(kb.ids) != 65:
             raise ValueError('kb_multitask requires exactly 65 literature queries')
         cache = torch.load(cfg.paths.text_embedding_cache, map_location='cpu', weights_only=False)
         if cache.get('max_length') != 64:
             raise ValueError('Literature query cache requires max_length=64')
-        location = load_location_embeddings(cfg.knowledge.location_query_cache, cfg.paths.location_csv)
+        location = load_location_embeddings(cfg.knowledge.location_query_cache, cfg.paths.location_csv, dataset=spec.name)
         literature, _ = permute_embeddings(literature, kb.ids, cfg.knowledge.embedding_permutation_seed)
         queries = torch.cat((literature, location))
         if checkpoint is not None:
@@ -154,7 +155,7 @@ def _build_model_inputs(cfg, checkpoint: dict[str, Any] | None = None):
             expected = checkpoint.get('multitask_hashes', {})
             if expected != _multitask_hashes(cfg):
                 raise ValueError('Multitask checkpoint input hashes mismatch')
-        return queries, kb.ids + LOCATION_IDS, kb.class_to_ids, kb.sha256
+        return queries, kb.ids + list(spec.location_ids), kb.class_to_ids, kb.sha256
     if not (cfg.model.use_knowledge or cfg.get_path('model.use_pecl', False)):
         return None, None, None, None
     if checkpoint is not None and "text_embeddings" in checkpoint.get("model_buffers", {}):
@@ -176,7 +177,7 @@ def _build_model_inputs(cfg, checkpoint: dict[str, Any] | None = None):
         if kb_ids is None or (needs_mapping and class_to_ids is None):
             raise ValueError("Knowledge checkpoint is missing kb_ids/class_to_ids")
         return embeddings, kb_ids, class_to_ids, checkpoint.get("kb_sha256")
-    kb = load_kb(cfg.paths.kb_json, cfg.knowledge.exclude_ids, CLASS_NAMES)
+    kb = load_kb(cfg.paths.kb_json, cfg.knowledge.exclude_ids, list(spec.class_names))
     embeddings = load_text_embeddings(
         cfg.paths.text_embedding_cache,
         kb,
@@ -262,10 +263,11 @@ def _run_epoch(model, loader, device, ce_loss, con_loss, cfg, optimizer=None, sc
         y_pred.extend(output["logits"].detach().argmax(dim=1).cpu().tolist())
     if sample_count == 0:
         raise ValueError("Cannot run an epoch with an empty dataloader")
-    metrics = compute_metrics(y_true, y_pred)
+    class_names = list(get_dataset_spec(cfg.get_path('data.dataset', 'btxrd')).class_names)
+    metrics = compute_metrics(y_true, y_pred, class_names=class_names)
     for key, predictions in branch_predictions.items():
         if predictions:
-            metrics[f'macro_f1_{key}'] = compute_metrics(y_true, predictions)['macro_f1']
+            metrics[f'macro_f1_{key}'] = compute_metrics(y_true, predictions, class_names=class_names)['macro_f1']
     return {**{key: value / sample_count for key, value in totals.items()}, **metrics}
 
 
@@ -296,7 +298,8 @@ def train(cfg) -> dict[str, Any]:
     model = BTXRDModel(cfg, embeddings, class_to_ids, kb_ids, pretrained=False if resume_checkpoint else None).to(device)
     if model.architecture == 'kb_multitask':
         from btxrd.models.kb_multitask import train_location_mask
-        model.proposition_branch.location_mask.copy_(train_location_mask(data.loaders['train'].dataset))
+        model.proposition_branch.location_mask.copy_(train_location_mask(
+            data.loaders['train'].dataset, cfg.get_path('data.dataset', 'btxrd')))
         if resume_checkpoint:
             for name in ('membership', 'location_mask'):
                 if not torch.equal(model.checkpoint_buffers()[name], resume_checkpoint['model_buffers'].get(name)):
@@ -436,8 +439,9 @@ def train(cfg) -> dict[str, Any]:
     }
     if model.architecture == 'kb_multitask':
         info['sha256'].update(_multitask_hashes(cfg))
-        info['excluded_location_columns'] = [item for item, valid in zip(kb_ids[65:], model.proposition_branch.location_mask.tolist()) if not valid]
-        info['knowledge_embedding_source_ids'] = permute_embeddings(embeddings[:65], kb_ids[:65], cfg.knowledge.embedding_permutation_seed)[1]
+        n_lit = model.proposition_branch.n_lit
+        info['excluded_location_columns'] = [item for item, valid in zip(kb_ids[n_lit:], model.proposition_branch.location_mask.tolist()) if not valid]
+        info['knowledge_embedding_source_ids'] = permute_embeddings(embeddings[:n_lit], kb_ids[:n_lit], cfg.knowledge.embedding_permutation_seed)[1]
     write_json(run_dir / "run_info.json", info)
     return result
 

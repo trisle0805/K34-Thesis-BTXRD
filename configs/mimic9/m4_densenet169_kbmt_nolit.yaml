@@ -1,0 +1,3 @@
+base: m1_densenet169_kbmt.yaml
+loss:
+  lit_weight: 0.0

@@ -11,7 +11,7 @@ import pandas as pd
 import torch
 
 from btxrd.config import Config, migrate_config
-from btxrd.constants import CLASS_NAMES
+from btxrd.datasets import get_dataset_spec
 from btxrd.data.dataset import build_dataloaders
 from btxrd.knowledge.kb import load_kb
 from btxrd.knowledge.text_encoder import load_text_embeddings
@@ -60,6 +60,9 @@ def _prediction_config(runtime_cfg, checkpoint_config: dict[str, Any]) -> Config
     if runtime['model']['backbone'] == 'skelex':
         runtime['model']['skelex']['vit_config'] = checkpoint_config['model']['skelex']['vit_config']
     mismatches = [key for key in _ARCHITECTURE_KEYS if _get_dotted(runtime, key) != _get_dotted(checkpoint_config, key)]
+    for key, default in (('data.dataset', 'btxrd'), ('text.max_length', 64)):
+        if runtime_cfg.get_path(key, default) != Config(checkpoint_config).get_path(key, default):
+            mismatches.append(key)
     if mismatches:
         raise ValueError(f"Prediction architecture differs from checkpoint at: {', '.join(mismatches)}")
     resolved = copy.deepcopy(checkpoint_config)
@@ -72,7 +75,8 @@ def _verify_optional_knowledge(cfg, checkpoint: dict[str, Any]) -> None:
     kb_path = cfg.paths.kb_json
     cache_path = cfg.paths.text_embedding_cache
     if kb_path:
-        kb = load_kb(kb_path, cfg.knowledge.exclude_ids, CLASS_NAMES)
+        spec = get_dataset_spec(cfg.get_path('data.dataset', 'btxrd'))
+        kb = load_kb(kb_path, cfg.knowledge.exclude_ids, list(spec.class_names))
         if kb.ids != checkpoint.get("kb_ids") or kb.sha256 != checkpoint.get("kb_sha256"):
             raise ValueError("Provided KB does not match checkpoint kb_ids/sha256")
         if cache_path:
@@ -88,6 +92,7 @@ def _verify_optional_knowledge(cfg, checkpoint: dict[str, Any]) -> None:
 def predict(cfg, checkpoint_path: str | Path, split: str = "test", return_extras: bool = False):
     checkpoint = load_checkpoint(checkpoint_path, "cpu")
     resolved = _prediction_config(cfg, checkpoint["config"])
+    spec = get_dataset_spec(resolved.get_path('data.dataset', 'btxrd'))
     if resolved.get_path('model.architecture', 'legacy') == 'pg':
         buffers = checkpoint.get('model_buffers', {})
         state = checkpoint['model_state']
@@ -127,7 +132,7 @@ def predict(cfg, checkpoint_path: str | Path, split: str = "test", return_extras
             if value is None or saved is None or not torch.equal(value, saved):
                 raise ValueError(f'Checkpoint multitask {name} mismatch')
         mask = buffers['location_mask']
-        if mask.dtype != torch.bool or mask.shape != (15,):
+        if mask.dtype != torch.bool or mask.shape != (len(spec.location_ids),):
             raise ValueError('Checkpoint multitask location_mask mismatch')
         model.proposition_branch.location_mask.copy_(mask)
     model.load_state_dict(checkpoint["model_state"])
@@ -167,10 +172,10 @@ def predict(cfg, checkpoint_path: str | Path, split: str = "test", return_extras
         "image_id": image_ids,
         "y_true": y_true,
         "y_pred": y_pred,
-        "true_class": [CLASS_NAMES[index] for index in y_true],
-        "pred_class": [CLASS_NAMES[index] for index in y_pred],
+        "true_class": [spec.class_names[index] for index in y_true],
+        "pred_class": [spec.class_names[index] for index in y_pred],
     })
-    for index, name in enumerate(CLASS_NAMES):
+    for index, name in enumerate(spec.class_names):
         frame[f"p_{name}"] = probability_array[:, index]
     if not return_extras:
         return frame
@@ -183,13 +188,13 @@ def predict(cfg, checkpoint_path: str | Path, split: str = "test", return_extras
     if model.architecture == 'kb_multitask':
         from btxrd.training.proposition_metrics import auxiliary_auroc
         locations = np.stack([data.loaders[split].dataset.locations[item].numpy() for item in image_ids])
-        tumor = np.asarray([CLASS_NAMES[i].lower() != 'normal' for i in y_true])
+        tumor = np.asarray([spec.class_names[i] != spec.normal_class for i in y_true])
         scores = extras['proposition_scores']
         from sklearn.metrics import accuracy_score, f1_score
         kb_predictions = extras['kb_class_scores'].argmax(1)
         extras['auxiliary_metrics'] = {'kb_set': {'accuracy': float(accuracy_score(y_true, kb_predictions)),
-                          'macro_f1': float(f1_score(y_true, kb_predictions, labels=list(range(8)), average='macro', zero_division=0))},
-                                      'location': auxiliary_auroc(locations[tumor], scores[tumor, 65:])}
+                          'macro_f1': float(f1_score(y_true, kb_predictions, labels=list(range(len(spec.class_names))), average='macro', zero_division=0))},
+                                      'location': auxiliary_auroc(locations[tumor], scores[tumor, model.proposition_branch.n_lit:])}
     if hasattr(model, 'knowledge_logit_scale'):
         extras['beta'] = model.knowledge_logit_scale.detach().cpu().numpy()
     return frame, extras

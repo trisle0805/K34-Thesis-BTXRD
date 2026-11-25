@@ -13,6 +13,7 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from btxrd.constants import CLASS_NAMES, VALID_SPLITS
+from btxrd.datasets import get_dataset_spec
 from btxrd.data.metadata import MetadataPreprocessor
 from btxrd.data.transforms import build_eval_transform, build_train_transform
 
@@ -27,7 +28,7 @@ class DataBundle:
 
 
 class BTXRDDataset(Dataset):
-    def __init__(self, frame: pd.DataFrame, image_dir: str | Path, columns: dict[str, str], image_ext: str, transform, metadata: np.ndarray | None = None):
+    def __init__(self, frame: pd.DataFrame, image_dir: str | Path, columns: dict[str, str], image_ext: str, transform, metadata: np.ndarray | None = None, class_names=None):
         self.frame = frame.reset_index(drop=True)
         self.image_dir = Path(image_dir)
         self.columns = columns
@@ -36,7 +37,7 @@ class BTXRDDataset(Dataset):
         self.metadata = metadata
         self.patient_cache = None
         self.locations = None
-        self.class_to_index = {name: index for index, name in enumerate(CLASS_NAMES)}
+        self.class_to_index = {name: index for index, name in enumerate(CLASS_NAMES if class_names is None else class_names)}
 
     def __len__(self) -> int:
         return len(self.frame)
@@ -73,7 +74,8 @@ def load_splits_frame(cfg) -> pd.DataFrame:
     image_col, label_col, split_col = required
     if frame[image_col].isna().any() or frame[image_col].duplicated().any():
         raise ValueError("splits image_id values must be non-null and unique")
-    invalid_labels = sorted(set(frame[label_col]) - set(CLASS_NAMES))
+    class_names = get_dataset_spec(cfg.get_path('data.dataset', 'btxrd')).class_names
+    invalid_labels = sorted(set(frame[label_col]) - set(class_names), key=str)
     if invalid_labels:
         raise ValueError(f"Unknown class labels: {invalid_labels}")
     invalid_splits = sorted(set(frame[split_col]) - VALID_SPLITS)
@@ -98,7 +100,8 @@ def load_class_weights(cfg) -> torch.Tensor:
     if missing:
         raise ValueError(f"Class-weights CSV missing column(s): {', '.join(missing)}")
     labels = frame[label_col].tolist()
-    if len(frame) != len(CLASS_NAMES) or frame[label_col].duplicated().any() or labels != CLASS_NAMES:
+    class_names = list(get_dataset_spec(cfg.get_path('data.dataset', 'btxrd')).class_names)
+    if len(frame) != len(class_names) or frame[label_col].duplicated().any() or labels != class_names:
         raise ValueError("Class-weights rows must match CLASS_NAMES exactly and in order")
     weights = pd.to_numeric(frame[weight_col], errors="coerce").to_numpy(dtype=np.float32)
     if not np.isfinite(weights).all() or (weights <= 0).any():
@@ -141,6 +144,8 @@ def _validate_images(frame: pd.DataFrame, cfg, splits: tuple[str, ...]) -> None:
 def build_dataloaders(cfg, splits: tuple[str, ...] = ("train", "val"), metadata_stats: dict[str, float] | None = None, train_generator_state: torch.Tensor | None = None) -> DataBundle:
     if not splits or any(split not in VALID_SPLITS for split in splits):
         raise ValueError(f"Invalid requested splits: {splits}")
+    spec = get_dataset_spec(cfg.get_path('data.dataset', 'btxrd'))
+    class_names = list(spec.class_names)
     frame = load_splits_frame(cfg)
     patient_cache = None
     if cfg.get_path('model.architecture', 'legacy') in {'image_text_concat', 'kb_multitask'} or (
@@ -153,7 +158,7 @@ def build_dataloaders(cfg, splits: tuple[str, ...] = ("train", "val"), metadata_
     locations = None
     if cfg.get_path('model.architecture') == 'kb_multitask':
         from btxrd.data.locations import load_locations
-        locations = load_locations(cfg.paths.location_labels_csv, frame.loc[frame[cfg.data.columns.split].isin(splits)], cfg.data.columns.image_id, cfg.data.columns.label)
+        locations = load_locations(cfg.paths.location_labels_csv, frame.loc[frame[cfg.data.columns.split].isin(splits)], cfg.data.columns.image_id, cfg.data.columns.label, dataset=spec.name)
     columns = cfg.data.columns.to_dict()
     split_col = columns["split"]
     if cfg.model.use_metadata:
@@ -169,7 +174,7 @@ def build_dataloaders(cfg, splits: tuple[str, ...] = ("train", "val"), metadata_
         split_frames[split] = subset
 
     train_frame = split_frames.get('train', frame[frame[split_col] == 'train'])
-    counts = train_frame[columns['label']].value_counts().reindex(CLASS_NAMES, fill_value=0)
+    counts = train_frame[columns['label']].value_counts().reindex(class_names, fill_value=0)
     inverse = counts.clip(lower=1).to_numpy(dtype=float) ** -0.5
     if cfg.loss.class_weighting == 'train_split':
         if (counts == 0).any():
@@ -177,7 +182,7 @@ def build_dataloaders(cfg, splits: tuple[str, ...] = ("train", "val"), metadata_
         class_weights = torch.tensor(inverse / inverse.mean(), dtype=torch.float32)
     balance_info = {'train_class_counts': counts.to_dict(),
                     'ce_class_weights': class_weights.tolist() if class_weights is not None else None,
-                    'sampler_class_weights': dict(zip(CLASS_NAMES, inverse.tolist())) if cfg.data.sampler == 'sqrt_inverse' else None}
+                    'sampler_class_weights': dict(zip(class_names, inverse.tolist())) if cfg.data.sampler == 'sqrt_inverse' else None}
 
     preprocessor: MetadataPreprocessor | None = None
     encoded: dict[str, np.ndarray | None] = {split: None for split in splits}
@@ -207,12 +212,14 @@ def build_dataloaders(cfg, splits: tuple[str, ...] = ("train", "val"), metadata_
             cfg.data.image_ext,
             train_transform if split == "train" else eval_transform,
             encoded[split],
+            class_names,
         )
+        dataset.dataset_spec = spec
         dataset.patient_cache = patient_cache
         dataset.locations = locations
         sampler = None
         if split == 'train' and cfg.data.sampler == 'sqrt_inverse':
-            sample_weights = subset[columns['label']].map(dict(zip(CLASS_NAMES, inverse))).tolist()
+            sample_weights = subset[columns['label']].map(dict(zip(class_names, inverse))).tolist()
             sampler = WeightedRandomSampler(sample_weights, len(subset), replacement=True, generator=generator)
         loaders[split] = DataLoader(
             dataset,

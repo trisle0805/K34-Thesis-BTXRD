@@ -1,0 +1,14 @@
+base: ../cv/_protocol.yaml
+data:
+  dataset: mimic9
+  expected_split_counts: null
+model:
+  aux_image_only: true
+text:
+  max_length: 256
+paths:
+  image_dir: images
+  splits_csv: splits.csv
+  output_dir: outputs
+knowledge:
+  exclude_ids: []

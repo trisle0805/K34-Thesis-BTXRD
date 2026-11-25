@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from btxrd.constants import EXPECTED_KB_PROPOSITIONS
+from btxrd.datasets import DATASET_REGISTRY
 from btxrd.utils.io import sha256_file
 
 
@@ -32,8 +33,10 @@ def load_kb(path: str | Path, exclude_ids: list[str], class_names: list[str]) ->
         raise ValueError("KB classes must exactly match CLASS_NAMES in order")
 
     propositions = raw["propositions"]
-    if len(propositions) != EXPECTED_KB_PROPOSITIONS:
-        raise ValueError(f"KB must contain exactly {EXPECTED_KB_PROPOSITIONS} propositions")
+    spec = next((spec for spec in DATASET_REGISTRY.values() if list(spec.class_names) == list(class_names)), None)
+    expected = spec.expected_kb_propositions if spec is not None else EXPECTED_KB_PROPOSITIONS
+    if expected is not None and len(propositions) != expected:
+        raise ValueError(f"KB must contain exactly {expected} propositions")
     proposition_ids = [item.get("id") for item in propositions]
     if len(proposition_ids) != len(set(proposition_ids)) or any(not item for item in proposition_ids):
         raise ValueError("KB proposition IDs must be non-empty and unique")

@@ -11,6 +11,7 @@ paths:
   text_embedding_cache: null
   output_dir: null
 data:
+  dataset: btxrd
   preprocessing: auto
   columns:
     image_id: image_id
@@ -63,6 +64,7 @@ metadata:
   hidden: 32
   dropout: 0.2
 model:
+  aux_image_only: false
   knowledge_decoder: global
   residual_knowledge_logits: false
   skelex:
