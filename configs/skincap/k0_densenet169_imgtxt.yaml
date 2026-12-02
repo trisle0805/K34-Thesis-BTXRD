@@ -1,0 +1,9 @@
+base: _protocol.yaml
+model:
+  architecture: image_text_concat
+paths:
+  text_csv: text_caption.csv
+  text_token_cache: text_tokens_256.pt
+text:
+  encoder_name: ncbi/MedCPT-Query-Encoder
+  max_length: 256

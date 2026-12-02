@@ -7,7 +7,7 @@ import numpy as np
 from pathlib import Path
 
 from btxrd.config import load_config
-from btxrd.datasets import get_dataset_spec
+from btxrd.datasets import resolve_dataset_spec
 from btxrd.training.metrics import compute_metrics
 from btxrd.training.predict import predict
 from btxrd.utils.io import write_json
@@ -24,7 +24,7 @@ def main() -> None:
     output_dir = Path(args.out)
     output_dir.mkdir(parents=True, exist_ok=True)
     cfg = load_config(args.config, args.set, require_training_assets=False)
-    class_names = list(get_dataset_spec(cfg.get_path('data.dataset', 'btxrd')).class_names)
+    class_names = list(resolve_dataset_spec(cfg).class_names)
     frame, extras = predict(
         cfg,
         args.checkpoint,

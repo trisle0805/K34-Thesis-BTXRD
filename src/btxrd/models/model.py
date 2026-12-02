@@ -9,7 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from btxrd.constants import CLASS_NAMES, IMAGE_FEATURE_DIM
-from btxrd.datasets import get_dataset_spec
+from btxrd.datasets import resolve_dataset_spec
 from btxrd.models.aggregation import build_aggregation
 from btxrd.models.cross_attention import PropositionCrossAttention
 from btxrd.models.fusion import ClassifierHead, MetadataMLP
@@ -21,7 +21,7 @@ from btxrd.models.class_decoder import ClassConditionedDecoder, build_class_prot
 class BTXRDModel(nn.Module):
     def __init__(self, cfg, text_embeddings: torch.Tensor | None = None, class_to_ids: dict[str, list[str]] | None = None, kb_ids: list[str] | None = None, pretrained: bool | None = None):
         super().__init__()
-        spec = get_dataset_spec(cfg.get_path('data.dataset', 'btxrd'))
+        spec = resolve_dataset_spec(cfg)
         self.use_metadata = bool(cfg.model.use_metadata)
         self.use_knowledge = bool(cfg.model.use_knowledge)
         if pretrained is None:
@@ -43,7 +43,7 @@ class BTXRDModel(nn.Module):
                 if self.architecture == 'kb_multitask':
                     from btxrd.models.kb_multitask import PropositionBranch
                     self.proposition_branch = PropositionBranch(text_embeddings, class_to_ids, kb_ids,
-                        dataset=spec.name, aux_image_only=cfg.get_path('model.aux_image_only', False))
+                        dataset=spec.name, aux_image_only=cfg.get_path('model.aux_image_only', False), spec=spec)
             else:
                 raise ValueError('Unknown architecture')
             return

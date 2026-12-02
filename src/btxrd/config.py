@@ -303,6 +303,8 @@ def validate_config(data: dict[str, Any], schema: dict[str, Any] | None = None, 
         raise ValueError("metadata.features must be [age, gender, region, view]")
 
     required_paths = ["image_dir", "splits_csv", "output_dir"]
+    if data_cfg.get('dataset') == 'skincap':
+        required_paths.append('kb_json')
     if loss["class_weighting"] == "csv":
         required_paths.append("class_weights_csv")
     if model["use_metadata"]:

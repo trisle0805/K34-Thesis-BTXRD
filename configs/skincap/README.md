@@ -1,0 +1,5 @@
+# SkinCAP templates
+
+The protocol inherits the MIMIC9 augmentation and optimization settings, uses RGB PNG images from `images_512`, and fixes the split column to `split`. Supply the prepared `splits.csv` with unique `image_id`, `class8`, and `split` columns and the prepared KB via `paths.kb_json` for every architecture, including B0 and prediction. Its ordered `classes` list preserves the 47 source CSV class-column order and must contain every split label. Never infer the order from split row appearance. Keep that ordering stable: SkinCAP checkpoints record and verify it.
+
+For K0 and M1 provide `text_caption.csv` (`image_id`, `text`) and its 256-token cache. M1 additionally requires literature embeddings, `skincon_propositions_v1.csv` (`id`, `name`, `text` in desired order), `skincon_labels.csv` (`image_id` and matching ID columns), and proposition embeddings. Supply paths through configuration overrides as needed. Both proposition cache scripts accept `--dataset skincap`; literature and auxiliary proposition caches use length 64, independently of the patient text length of 256.

@@ -22,7 +22,7 @@ class KnowledgeBase:
     sha256: str
 
 
-def load_kb(path: str | Path, exclude_ids: list[str], class_names: list[str]) -> KnowledgeBase:
+def load_kb(path: str | Path, exclude_ids: list[str], class_names: list[str], *, dataset: str | None = None) -> KnowledgeBase:
     path = Path(path)
     raw = json.loads(path.read_text(encoding="utf-8"))
     required = {"classes", "meta", "propositions", "query_ids", "prototypes"}
@@ -34,7 +34,7 @@ def load_kb(path: str | Path, exclude_ids: list[str], class_names: list[str]) ->
 
     propositions = raw["propositions"]
     spec = next((spec for spec in DATASET_REGISTRY.values() if list(spec.class_names) == list(class_names)), None)
-    expected = spec.expected_kb_propositions if spec is not None else EXPECTED_KB_PROPOSITIONS
+    expected = None if dataset == 'skincap' else (spec.expected_kb_propositions if spec is not None else EXPECTED_KB_PROPOSITIONS)
     if expected is not None and len(propositions) != expected:
         raise ValueError(f"KB must contain exactly {expected} propositions")
     proposition_ids = [item.get("id") for item in propositions]

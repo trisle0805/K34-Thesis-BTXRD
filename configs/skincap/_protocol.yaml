@@ -1,0 +1,16 @@
+base: ../mimic9/_protocol.yaml
+data:
+  dataset: skincap
+  columns:
+    split: split
+  expected_split_counts: null
+train:
+  epochs: 30
+  step_size: 8
+paths:
+  image_dir: images_512
+  splits_csv: splits.csv
+  kb_json: skincap_kb_47class.json
+  text_csv: text_caption.csv
+text:
+  max_length: 256

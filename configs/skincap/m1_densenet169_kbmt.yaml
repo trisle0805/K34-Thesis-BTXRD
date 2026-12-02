@@ -1,0 +1,14 @@
+base: k0_densenet169_imgtxt.yaml
+model:
+  architecture: kb_multitask
+  use_knowledge: true
+knowledge:
+  location_query_cache: location_queries.pt
+paths:
+  kb_json: skincap_kb_47class.json
+  text_embedding_cache: text_embeddings.pt
+  location_csv: skincon_propositions_v1.csv
+  location_labels_csv: skincon_labels.csv
+loss:
+  lit_weight: 1.0
+  loc_weight: 1.0

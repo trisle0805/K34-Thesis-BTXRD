@@ -18,20 +18,20 @@ def train_location_mask(dataset, dataset_name=None):
     if dataset_name is None:
         names = tuple(getattr(dataset, 'class_to_index', {}))
         dataset_name = 'mimic9' if names == get_dataset_spec('mimic9').class_names else 'btxrd'
-    spec = get_dataset_spec(dataset_name)
+    spec = getattr(dataset, 'dataset_spec', get_dataset_spec(dataset_name))
     frame = dataset.frame
     if spec.normal_class is None:
         from btxrd.data.locations import location_train_mask
-        return location_train_mask(dataset.locations, frame[dataset.columns['image_id']].astype(str), spec.name)
+        return location_train_mask(dataset.locations, frame[dataset.columns['image_id']].astype(str), spec.name, spec.location_ids)
     tumor = frame[dataset.columns['label']].ne(CLASS_NAMES[NORMAL_INDEX])
     values = [dataset.locations[item] for item in frame.loc[tumor, dataset.columns['image_id']].astype(str)]
     return torch.stack(values).sum(0).gt(0) if values else torch.zeros(len(spec.location_ids), dtype=torch.bool)
 
 
 class PropositionBranch(nn.Module):
-    def __init__(self, queries, class_to_ids, ids, *, dataset='btxrd', aux_image_only=False):
+    def __init__(self, queries, class_to_ids, ids, *, dataset='btxrd', aux_image_only=False, spec=None):
         super().__init__()
-        spec = get_dataset_spec(dataset)
+        spec = spec or get_dataset_spec(dataset)
         self.n_aux = len(spec.location_ids)
         if queries is None or queries.ndim != 2 or queries.shape[1] != 768 or not torch.isfinite(queries).all():
             raise ValueError('kb_multitask requires finite Nx768 queries')

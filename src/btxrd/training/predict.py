@@ -11,7 +11,7 @@ import pandas as pd
 import torch
 
 from btxrd.config import Config, migrate_config
-from btxrd.datasets import get_dataset_spec
+from btxrd.datasets import resolve_dataset_spec
 from btxrd.data.dataset import build_dataloaders
 from btxrd.knowledge.kb import load_kb
 from btxrd.knowledge.text_encoder import load_text_embeddings
@@ -75,8 +75,8 @@ def _verify_optional_knowledge(cfg, checkpoint: dict[str, Any]) -> None:
     kb_path = cfg.paths.kb_json
     cache_path = cfg.paths.text_embedding_cache
     if kb_path:
-        spec = get_dataset_spec(cfg.get_path('data.dataset', 'btxrd'))
-        kb = load_kb(kb_path, cfg.knowledge.exclude_ids, list(spec.class_names))
+        spec = resolve_dataset_spec(cfg)
+        kb = load_kb(kb_path, cfg.knowledge.exclude_ids, list(spec.class_names), dataset=spec.name)
         if kb.ids != checkpoint.get("kb_ids") or kb.sha256 != checkpoint.get("kb_sha256"):
             raise ValueError("Provided KB does not match checkpoint kb_ids/sha256")
         if cache_path:
@@ -92,7 +92,9 @@ def _verify_optional_knowledge(cfg, checkpoint: dict[str, Any]) -> None:
 def predict(cfg, checkpoint_path: str | Path, split: str = "test", return_extras: bool = False):
     checkpoint = load_checkpoint(checkpoint_path, "cpu")
     resolved = _prediction_config(cfg, checkpoint["config"])
-    spec = get_dataset_spec(resolved.get_path('data.dataset', 'btxrd'))
+    spec = resolve_dataset_spec(resolved)
+    if spec.name == 'skincap' and checkpoint.get('class_names') != list(spec.class_names):
+        raise ValueError('SkinCAP checkpoint class order mismatch')
     if resolved.get_path('model.architecture', 'legacy') == 'pg':
         buffers = checkpoint.get('model_buffers', {})
         state = checkpoint['model_state']

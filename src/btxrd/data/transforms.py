@@ -47,7 +47,7 @@ def build_train_transform(data_cfg):
                 scale=tuple(get(aug, "scale")),
             ),
             *([transforms.ColorJitter(brightness=aug.get("brightness", 0), contrast=aug.get("contrast", 0))] if aug.get("brightness", 0) or aug.get("contrast", 0) else []),
-            transforms.Grayscale(num_output_channels=3),
+            *([] if data_cfg.get('dataset', 'btxrd') == 'skincap' else [transforms.Grayscale(num_output_channels=3)]),
             transforms.ToTensor(),
             _normalization(data_cfg),
         ]
@@ -61,7 +61,7 @@ def build_eval_transform(data_cfg):
     return transforms.Compose(
         [
             transforms.Resize((size, size)),
-            transforms.Grayscale(num_output_channels=3),
+            *([] if data_cfg.get('dataset', 'btxrd') == 'skincap' else [transforms.Grayscale(num_output_channels=3)]),
             transforms.ToTensor(),
             _normalization(data_cfg),
         ]

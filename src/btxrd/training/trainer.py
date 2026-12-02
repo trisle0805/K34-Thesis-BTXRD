@@ -28,7 +28,7 @@ from btxrd.training.metrics import compute_metrics
 from btxrd.training.predict import _ARCHITECTURE_KEYS
 from btxrd.utils.io import environment_info, git_commit, sha256_file, write_json
 from btxrd.utils.seed import capture_rng_state, restore_rng_state, seed_everything
-from btxrd.datasets import get_dataset_spec
+from btxrd.datasets import resolve_dataset_spec
 from btxrd.training.optim import build_optimizer, build_scheduler
 from btxrd.config import migrate_config
 
@@ -136,10 +136,10 @@ def _prepare_run_dir(cfg) -> Path:
 
 
 def _build_model_inputs(cfg, checkpoint: dict[str, Any] | None = None):
-    spec = get_dataset_spec(cfg.get_path('data.dataset', 'btxrd'))
+    spec = resolve_dataset_spec(cfg)
     if cfg.get_path('model.architecture') == 'kb_multitask':
         from btxrd.data.locations import load_location_embeddings
-        kb = load_kb(cfg.paths.kb_json, cfg.knowledge.exclude_ids, list(spec.class_names))
+        kb = load_kb(cfg.paths.kb_json, cfg.knowledge.exclude_ids, list(spec.class_names), dataset=spec.name)
         literature = load_text_embeddings(cfg.paths.text_embedding_cache, kb, cfg.knowledge.text_encoder_name)
         if spec.name == 'btxrd' and len(kb.ids) != 65:
             raise ValueError('kb_multitask requires exactly 65 literature queries')
@@ -177,7 +177,7 @@ def _build_model_inputs(cfg, checkpoint: dict[str, Any] | None = None):
         if kb_ids is None or (needs_mapping and class_to_ids is None):
             raise ValueError("Knowledge checkpoint is missing kb_ids/class_to_ids")
         return embeddings, kb_ids, class_to_ids, checkpoint.get("kb_sha256")
-    kb = load_kb(cfg.paths.kb_json, cfg.knowledge.exclude_ids, list(spec.class_names))
+    kb = load_kb(cfg.paths.kb_json, cfg.knowledge.exclude_ids, list(spec.class_names), dataset=spec.name)
     embeddings = load_text_embeddings(
         cfg.paths.text_embedding_cache,
         kb,
@@ -263,7 +263,7 @@ def _run_epoch(model, loader, device, ce_loss, con_loss, cfg, optimizer=None, sc
         y_pred.extend(output["logits"].detach().argmax(dim=1).cpu().tolist())
     if sample_count == 0:
         raise ValueError("Cannot run an epoch with an empty dataloader")
-    class_names = list(get_dataset_spec(cfg.get_path('data.dataset', 'btxrd')).class_names)
+    class_names = list(resolve_dataset_spec(cfg).class_names)
     metrics = compute_metrics(y_true, y_pred, class_names=class_names)
     for key, predictions in branch_predictions.items():
         if predictions:
@@ -281,6 +281,9 @@ def train(cfg) -> dict[str, Any]:
     resume_checkpoint = load_checkpoint(run_dir / "last.pt", "cpu") if cfg.train.resume else None
     if resume_checkpoint:
         _validate_resume_config(cfg, resume_checkpoint["config"])
+        if cfg.get_path('data.dataset', 'btxrd') == 'skincap':
+            if resume_checkpoint.get('class_names') != list(resolve_dataset_spec(cfg).class_names):
+                raise ValueError('SkinCAP checkpoint class order mismatch')
         completed_result = _completed_resume_result(cfg, resume_checkpoint, run_dir)
         if completed_result is not None:
             return completed_result
@@ -375,6 +378,8 @@ def train(cfg) -> dict[str, Any]:
             "vit_config": model.image_encoder.vit.config.to_dict() if cfg.model.backbone == 'skelex' else None,
             'train_batches': len(data.loaders['train']),
         }
+        if cfg.get_path('data.dataset', 'btxrd') == 'skincap':
+            state['class_names'] = list(resolve_dataset_spec(cfg).class_names)
         if model.architecture == 'kb_multitask':
             state['multitask_hashes'] = _multitask_hashes(cfg)
         if improved:
@@ -406,6 +411,8 @@ def train(cfg) -> dict[str, Any]:
         used_files.append("metadata_csv")
     if cfg.model.use_knowledge or cfg.model.use_pecl:
         used_files.extend(["kb_json", "text_embedding_cache"])
+    elif cfg.get_path('data.dataset', 'btxrd') == 'skincap':
+        used_files.append('kb_json')
     if model.architecture == 'kb_multitask':
         used_files.extend(['location_csv', 'location_labels_csv'])
     blocks = dict(model.named_children())

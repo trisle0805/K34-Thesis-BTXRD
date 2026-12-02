@@ -19,7 +19,11 @@ def main() -> None:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--dataset", choices=tuple(DATASET_REGISTRY), default="btxrd")
     args = parser.parse_args()
-    kb = load_kb(args.kb, [], list(get_dataset_spec(args.dataset).class_names))
+    classes = list(get_dataset_spec(args.dataset).class_names)
+    if args.dataset == 'skincap':
+        kb = load_kb(args.kb, [], classes, dataset='skincap')
+    else:
+        kb = load_kb(args.kb, [], classes)
     embeddings = encode_texts(kb.all_texts, args.model, args.max_length, args.device, args.batch_size)
     save_text_embedding_cache(args.out, kb, embeddings, args.model, args.max_length)
 

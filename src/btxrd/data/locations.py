@@ -9,9 +9,11 @@ from btxrd.utils.io import sha256_file
 LOCATION_IDS = [f'L{i:02d}' for i in range(1, 16)]
 
 
-def load_locations(path, frame, image_column, label_column, dataset='btxrd'):
+def load_locations(path, frame, image_column, label_column, dataset='btxrd', location_ids=None):
     spec = get_dataset_spec(dataset)
-    location_ids = list(spec.location_ids)
+    location_ids = list(spec.location_ids if location_ids is None else location_ids)
+    if not location_ids:
+        raise ValueError('Location proposition IDs are required')
     table = pd.read_csv(path, dtype={image_column: str})
     if image_column not in table:
         raise ValueError('Location image IDs are required')
@@ -42,9 +44,9 @@ def load_locations(path, frame, image_column, label_column, dataset='btxrd'):
     return dict(zip(ids, torch.from_numpy(selected)))
 
 
-def location_train_mask(locations, image_ids, dataset='btxrd'):
+def location_train_mask(locations, image_ids, dataset='btxrd', location_ids=None):
     """Columns with both observed classes in the training fold (NaNs ignored)."""
-    count = len(get_dataset_spec(dataset).location_ids)
+    count = len(get_dataset_spec(dataset).location_ids if location_ids is None else location_ids)
     rows = [locations[str(image_id)] for image_id in image_ids]
     if not rows:
         return torch.zeros(count, dtype=torch.bool)
@@ -57,10 +59,16 @@ def location_train_mask(locations, image_ids, dataset='btxrd'):
 def location_definition(path, dataset='btxrd'):
     location_ids = list(get_dataset_spec(dataset).location_ids)
     frame = pd.read_csv(path)
+    if dataset == 'skincap':
+        if 'id' not in frame or frame['id'].isna().any():
+            raise ValueError('SkinCAP auxiliary IDs are required')
+        location_ids = frame['id'].tolist()
+        if not location_ids or any(not isinstance(item, str) or not item.strip() for item in location_ids) or len(set(location_ids)) != len(location_ids):
+            raise ValueError('SkinCAP auxiliary IDs must be nonempty and unique')
     if list(frame.get('id', [])) != location_ids or 'text' not in frame or frame.text.isna().any() or not frame.text.str.strip().ne('').all():
         raise ValueError(f'Location CSV must define ordered {location_ids[0]}..{location_ids[-1]} and nonempty texts')
-    if dataset == 'mimic9' and ('name' not in frame or frame.name.isna().any() or not frame.name.astype(str).str.strip().ne('').all()):
-        raise ValueError('MIMIC9 auxiliary propositions require nonempty names')
+    if dataset in {'mimic9', 'skincap'} and ('name' not in frame or frame.name.isna().any() or not frame.name.astype(str).str.strip().ne('').all()):
+        raise ValueError(f'{dataset.upper()} auxiliary propositions require nonempty names')
     return dict(ids=location_ids, texts=frame.text.tolist(), encoder_name='ncbi/MedCPT-Query-Encoder',
                 max_length=64, pooling='cls', csv_sha256=sha256_file(path))
 
@@ -71,7 +79,7 @@ def load_location_embeddings(cache_path, csv_path, dataset='btxrd'):
         if cache.get(key) != value:
             raise ValueError(f'Location embedding cache mismatch: {key}')
     embeddings = cache.get('embeddings')
-    count = len(get_dataset_spec(dataset).location_ids)
+    count = len(location_definition(csv_path, dataset)['ids'])
     if not isinstance(embeddings, torch.Tensor) or embeddings.shape != (count, 768) or not torch.isfinite(embeddings).all():
         raise ValueError(f'Location embeddings must be finite {count}x768')
     return embeddings.float()

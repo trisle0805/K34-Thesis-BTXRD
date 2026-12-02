@@ -13,7 +13,7 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from btxrd.constants import CLASS_NAMES, VALID_SPLITS
-from btxrd.datasets import get_dataset_spec
+from btxrd.datasets import resolve_dataset_spec
 from btxrd.data.metadata import MetadataPreprocessor
 from btxrd.data.transforms import build_eval_transform, build_train_transform
 
@@ -28,12 +28,13 @@ class DataBundle:
 
 
 class BTXRDDataset(Dataset):
-    def __init__(self, frame: pd.DataFrame, image_dir: str | Path, columns: dict[str, str], image_ext: str, transform, metadata: np.ndarray | None = None, class_names=None):
+    def __init__(self, frame: pd.DataFrame, image_dir: str | Path, columns: dict[str, str], image_ext: str, transform, metadata: np.ndarray | None = None, class_names=None, image_mode='L'):
         self.frame = frame.reset_index(drop=True)
         self.image_dir = Path(image_dir)
         self.columns = columns
         self.image_ext = image_ext
         self.transform = transform
+        self.image_mode = image_mode
         self.metadata = metadata
         self.patient_cache = None
         self.locations = None
@@ -49,7 +50,7 @@ class BTXRDDataset(Dataset):
         row = self.frame.iloc[index]
         image_id = str(row[self.columns["image_id"]])
         with Image.open(self._image_path(image_id)) as image:
-            tensor = self.transform(image.convert("L"))
+            tensor = self.transform(image.convert(self.image_mode))
         sample: dict[str, Any] = {
             "image": tensor,
             "label": self.class_to_index[str(row[self.columns["label"]])],
@@ -74,7 +75,7 @@ def load_splits_frame(cfg) -> pd.DataFrame:
     image_col, label_col, split_col = required
     if frame[image_col].isna().any() or frame[image_col].duplicated().any():
         raise ValueError("splits image_id values must be non-null and unique")
-    class_names = get_dataset_spec(cfg.get_path('data.dataset', 'btxrd')).class_names
+    class_names = resolve_dataset_spec(cfg).class_names
     invalid_labels = sorted(set(frame[label_col]) - set(class_names), key=str)
     if invalid_labels:
         raise ValueError(f"Unknown class labels: {invalid_labels}")
@@ -100,7 +101,7 @@ def load_class_weights(cfg) -> torch.Tensor:
     if missing:
         raise ValueError(f"Class-weights CSV missing column(s): {', '.join(missing)}")
     labels = frame[label_col].tolist()
-    class_names = list(get_dataset_spec(cfg.get_path('data.dataset', 'btxrd')).class_names)
+    class_names = list(resolve_dataset_spec(cfg).class_names)
     if len(frame) != len(class_names) or frame[label_col].duplicated().any() or labels != class_names:
         raise ValueError("Class-weights rows must match CLASS_NAMES exactly and in order")
     weights = pd.to_numeric(frame[weight_col], errors="coerce").to_numpy(dtype=np.float32)
@@ -144,7 +145,7 @@ def _validate_images(frame: pd.DataFrame, cfg, splits: tuple[str, ...]) -> None:
 def build_dataloaders(cfg, splits: tuple[str, ...] = ("train", "val"), metadata_stats: dict[str, float] | None = None, train_generator_state: torch.Tensor | None = None) -> DataBundle:
     if not splits or any(split not in VALID_SPLITS for split in splits):
         raise ValueError(f"Invalid requested splits: {splits}")
-    spec = get_dataset_spec(cfg.get_path('data.dataset', 'btxrd'))
+    spec = resolve_dataset_spec(cfg)
     class_names = list(spec.class_names)
     frame = load_splits_frame(cfg)
     patient_cache = None
@@ -158,7 +159,7 @@ def build_dataloaders(cfg, splits: tuple[str, ...] = ("train", "val"), metadata_
     locations = None
     if cfg.get_path('model.architecture') == 'kb_multitask':
         from btxrd.data.locations import load_locations
-        locations = load_locations(cfg.paths.location_labels_csv, frame.loc[frame[cfg.data.columns.split].isin(splits)], cfg.data.columns.image_id, cfg.data.columns.label, dataset=spec.name)
+        locations = load_locations(cfg.paths.location_labels_csv, frame.loc[frame[cfg.data.columns.split].isin(splits)], cfg.data.columns.image_id, cfg.data.columns.label, dataset=spec.name, location_ids=spec.location_ids)
     columns = cfg.data.columns.to_dict()
     split_col = columns["split"]
     if cfg.model.use_metadata:
@@ -213,6 +214,7 @@ def build_dataloaders(cfg, splits: tuple[str, ...] = ("train", "val"), metadata_
             train_transform if split == "train" else eval_transform,
             encoded[split],
             class_names,
+            image_mode='RGB' if spec.name == 'skincap' else 'L',
         )
         dataset.dataset_spec = spec
         dataset.patient_cache = patient_cache
