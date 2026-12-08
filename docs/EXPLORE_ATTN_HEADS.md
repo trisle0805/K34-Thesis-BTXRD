@@ -1,0 +1,123 @@
+# Thử nghiệm attention heads
+
+Các cấu hình trong `configs/cv/explore/` và `configs/mimic9/explore/` có ghi chú
+`EXPLORE` và không dùng cho kết quả luận văn đã khóa.
+
+## Hai thay đổi tùy chọn
+
+- `model.fusion: token_attention`: thay GAP/mean pooling và Linear của K0 bằng
+  attention lớp học được trên các token DenseNet và token MedCPT đã che padding.
+  Query lớp độc lập với toàn bộ proposition/KB.
+- `model.evidence_kv: joint`: trong M1, chiếu token ảnh và văn bản riêng rồi gộp
+  chúng thành một chuỗi K/V. Một softmax duy nhất so sánh tất cả token cho mỗi
+  proposition query cố định.
+
+Giá trị mặc định vẫn là `fusion: concat_pool` và `evidence_kv: separate`.
+Các checkpoint cũ được migration sang hai giá trị này khi resume hoặc predict.
+
+## Chạy MIMIC9 fold 0 trong Colab
+
+Ví dụ dưới đây chỉ mô tả vị trí asset bằng biến shell; toàn bộ đường dẫn thực tế
+được truyền qua `--set`. Thay các giá trị trong `MIMIC_ASSETS` và `OUTPUT_ROOT`.
+
+```bash
+export MIMIC_ASSETS="/content/drive/MyDrive/Cao học/<thư-mục-MIMIC9>"
+export OUTPUT_ROOT="/content/drive/MyDrive/Cao học/K34_EXPLORE/attn_heads"
+export PYTHONUNBUFFERED=1
+
+python scripts/train.py \
+  --config configs/mimic9/explore/k0a_densenet169_attnhead.yaml \
+  --set train.epochs=30 train.step_size=8 text.max_length=256 \
+    paths.image_dir="$MIMIC_ASSETS/images" \
+    paths.splits_csv="$MIMIC_ASSETS/splits_fold0.csv" \
+    paths.text_csv="$MIMIC_ASSETS/text.csv" \
+    paths.text_token_cache="$MIMIC_ASSETS/text_tokens_256.pt" \
+    paths.output_dir="$OUTPUT_ROOT" \
+    run.name=k0a_densenet169_attnhead_fold0
+
+python scripts/train.py \
+  --config configs/mimic9/explore/m1a_densenet169_kbmt_attn.yaml \
+  --set train.epochs=30 train.step_size=8 text.max_length=256 \
+    paths.image_dir="$MIMIC_ASSETS/images" \
+    paths.splits_csv="$MIMIC_ASSETS/splits_fold0.csv" \
+    paths.text_csv="$MIMIC_ASSETS/text.csv" \
+    paths.text_token_cache="$MIMIC_ASSETS/text_tokens_256.pt" \
+    paths.kb_json="$MIMIC_ASSETS/kb.json" \
+    paths.text_embedding_cache="$MIMIC_ASSETS/text_embeddings.pt" \
+    paths.location_csv="$MIMIC_ASSETS/location_propositions.csv" \
+    paths.location_labels_csv="$MIMIC_ASSETS/location_labels.csv" \
+    knowledge.location_query_cache="$MIMIC_ASSETS/location_queries.pt" \
+    paths.output_dir="$OUTPUT_ROOT" \
+    run.name=m1a_densenet169_kbmt_attn_fold0
+
+python scripts/train.py \
+  --config configs/mimic9/explore/m1b_densenet169_kbmt_jointkv.yaml \
+  --set train.epochs=30 train.step_size=8 text.max_length=256 \
+    paths.image_dir="$MIMIC_ASSETS/images" \
+    paths.splits_csv="$MIMIC_ASSETS/splits_fold0.csv" \
+    paths.text_csv="$MIMIC_ASSETS/text.csv" \
+    paths.text_token_cache="$MIMIC_ASSETS/text_tokens_256.pt" \
+    paths.kb_json="$MIMIC_ASSETS/kb.json" \
+    paths.text_embedding_cache="$MIMIC_ASSETS/text_embeddings.pt" \
+    paths.location_csv="$MIMIC_ASSETS/location_propositions.csv" \
+    paths.location_labels_csv="$MIMIC_ASSETS/location_labels.csv" \
+    knowledge.location_query_cache="$MIMIC_ASSETS/location_queries.pt" \
+    paths.output_dir="$OUTPUT_ROOT" \
+    run.name=m1b_densenet169_kbmt_jointkv_fold0
+```
+
+Output lần lượt nằm tại:
+
+- `MyDrive/Cao học/K34_EXPLORE/attn_heads/k0a_densenet169_attnhead_fold0/`
+- `MyDrive/Cao học/K34_EXPLORE/attn_heads/m1a_densenet169_kbmt_attn_fold0/`
+- `MyDrive/Cao học/K34_EXPLORE/attn_heads/m1b_densenet169_kbmt_jointkv_fold0/`
+
+## Evaluate `best.pt` trên test
+
+Chọn `CONFIG` và `RUN` tương ứng với một trong ba lần chạy:
+
+```bash
+CONFIG=k0a_densenet169_attnhead
+RUN=k0a_densenet169_attnhead_fold0
+
+python scripts/evaluate.py \
+  --config "configs/mimic9/explore/$CONFIG.yaml" \
+  --checkpoint "$OUTPUT_ROOT/$RUN/best.pt" \
+  --split test \
+  --out "$OUTPUT_ROOT/$RUN/eval_test" \
+  --set text.max_length=256 \
+    paths.image_dir="$MIMIC_ASSETS/images" \
+    paths.splits_csv="$MIMIC_ASSETS/splits_fold0.csv" \
+    paths.text_csv="$MIMIC_ASSETS/text.csv" \
+    paths.text_token_cache="$MIMIC_ASSETS/text_tokens_256.pt" \
+    paths.kb_json="$MIMIC_ASSETS/kb.json" \
+    paths.text_embedding_cache="$MIMIC_ASSETS/text_embeddings.pt" \
+    paths.location_csv="$MIMIC_ASSETS/location_propositions.csv" \
+    paths.location_labels_csv="$MIMIC_ASSETS/location_labels.csv" \
+    knowledge.location_query_cache="$MIMIC_ASSETS/location_queries.pt" \
+    paths.output_dir="$OUTPUT_ROOT" \
+    run.name="$RUN"
+```
+
+Đổi biến `CONFIG`/`RUN` sang tên M1a hoặc M1b để evaluate hai cấu hình còn lại.
+K0 không sử dụng các asset KB, nhưng truyền chúng giúp tái sử dụng cùng một bộ
+override và không cần hardcode đường dẫn trong code.
+
+## Số tham số
+
+Giá trị dưới đây được in bởi `test_explore_parameter_counts` với encoder
+DenseNet-169 thật (`pretrained=False`); nhánh/đầu được khởi tạo từ từng config.
+
+| Dataset | Config | Encoder | Đầu chẩn đoán | Nhánh mệnh đề |
+|---|---|---:|---:|---:|
+| BTXRD | k0a_densenet169_attnhead | 12,484,480 | 4,244,737 | 0 |
+| BTXRD | m1a_densenet169_kbmt_attn | 12,484,480 | 4,244,737 | 4,527,873 |
+| BTXRD | m1b_densenet169_kbmt_jointkv | 12,484,480 | 212,744 | 4,527,873 |
+| MIMIC9 | k0a_densenet169_attnhead | 12,484,480 | 4,245,505 | 0 |
+| MIMIC9 | m1a_densenet169_kbmt_attn | 12,484,480 | 4,245,505 | 4,527,873 |
+| MIMIC9 | m1b_densenet169_kbmt_jointkv | 12,484,480 | 214,665 | 4,527,873 |
+
+MIMIC9 có thêm một lớp, nên đầu chẩn đoán tăng đúng 768 tham số lớp query và
+một bias Linear của classifier dùng chung (hoặc số khác biệt tương ứng ở đầu
+cũ). Query nhánh mệnh đề lưu dưới dạng buffer, không tính trong bảng tham số
+huấn luyện được.

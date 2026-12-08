@@ -8,6 +8,38 @@ from btxrd.models.proposition_guided import FixedQueryAttention, validate_text
 
 NORMAL_INDEX = next(i for i, name in enumerate(CLASS_NAMES) if name.lower() == 'normal')
 
+
+class JointFixedQueryAttention(nn.Module):
+    """One fixed-query attention over concatenated image and text tokens."""
+    def __init__(self):
+        super().__init__()
+        self.image_key = nn.Linear(1664, 768)
+        self.image_value = nn.Linear(1664, 768)
+        self.text_key = nn.Linear(768, 768)
+        self.text_value = nn.Linear(768, 768)
+        self.output = nn.Linear(768, 768)
+        self.dropout = nn.Dropout(.1)
+        self.norm = nn.LayerNorm(768)
+
+    def forward(self, queries, image, tokens, mask):
+        validate_text(tokens, mask)
+        batch, image_length, _ = image.shape
+        length = image_length + tokens.shape[1]
+        key = torch.cat((self.image_key(image), self.text_key(tokens.float())), dim=1)
+        value = torch.cat((self.image_value(image), self.text_value(tokens.float())), dim=1)
+        key = key.reshape(batch, length, 8, 96).transpose(1, 2)
+        value = value.reshape(batch, length, 8, 96).transpose(1, 2)
+        query = queries.reshape(queries.shape[0], 8, 96).permute(1, 0, 2)
+        scores = torch.matmul(query, key.transpose(-1, -2)) / (96 ** .5)
+        padding = torch.cat((torch.zeros(batch, image_length, dtype=torch.bool, device=mask.device),
+                             ~mask), dim=1)
+        scores = scores.masked_fill(padding[:, None, None, :], float('-inf'))
+        weights = scores.softmax(-1)
+        context = torch.matmul(weights, value).transpose(1, 2).reshape(batch, queries.shape[0], 768)
+        output = self.norm(queries + self.dropout(self.output(context)))
+        return output, weights[..., :image_length], weights[..., image_length:]
+
+
 def kb_class_scores(scores, membership):
     """Float32 log-mean-exp over each class's (possibly shared) propositions."""
     values = scores[:, :membership.shape[1]].float().unsqueeze(1)
@@ -29,7 +61,8 @@ def train_location_mask(dataset, dataset_name=None):
 
 
 class PropositionBranch(nn.Module):
-    def __init__(self, queries, class_to_ids, ids, *, dataset='btxrd', aux_image_only=False):
+    def __init__(self, queries, class_to_ids, ids, *, dataset='btxrd', aux_image_only=False,
+                 evidence_kv='separate'):
         super().__init__()
         spec = get_dataset_spec(dataset)
         self.n_aux = len(spec.location_ids)
@@ -52,22 +85,36 @@ class PropositionBranch(nn.Module):
         if not self.membership.any(1).all():
             raise ValueError('Every class requires at least one literature proposition')
         self.register_buffer('location_mask', torch.zeros(self.n_aux, dtype=torch.bool))
-        self.image_attention = FixedQueryAttention(1664)
-        self.text_attention = FixedQueryAttention(768)
-        self.scorer = nn.Sequential(nn.Linear(1536, 256), nn.GELU(), nn.Dropout(.1), nn.Linear(256, 1))
+        self.evidence_kv = evidence_kv
+        if evidence_kv == 'separate':
+            self.image_attention = FixedQueryAttention(1664)
+            self.text_attention = FixedQueryAttention(768)
+            scorer_dim = 1536
+        elif evidence_kv == 'joint':
+            if aux_image_only:
+                raise ValueError('joint evidence_kv is incompatible with aux_image_only')
+            self.joint_attention = JointFixedQueryAttention()
+            scorer_dim = 768
+        else:
+            raise ValueError('Invalid evidence_kv')
+        self.scorer = nn.Sequential(nn.Linear(scorer_dim, 256), nn.GELU(), nn.Dropout(.1), nn.Linear(256, 1))
         if aux_image_only:
             self.aux_scorer = nn.Sequential(nn.Linear(768, 256), nn.GELU(), nn.Dropout(.1), nn.Linear(256, 1))
 
     def forward(self, image, tokens, mask):
         validate_text(tokens, mask)
-        visual, attn_img = self.image_attention(self.Q, image)
-        text, attn_txt = self.text_attention(self.Q, tokens.float(), mask)
-        if hasattr(self, 'aux_scorer'):
-            lit_scores = self.scorer(torch.cat((visual[:, :self.n_lit], text[:, :self.n_lit]), -1)).squeeze(-1)
-            aux_scores = self.aux_scorer(visual[:, self.n_lit:]).squeeze(-1)
-            scores = torch.cat((lit_scores, aux_scores), dim=1)
+        if self.evidence_kv == 'joint':
+            features, attn_img, attn_txt = self.joint_attention(self.Q, image, tokens, mask)
+            scores = self.scorer(features).squeeze(-1)
         else:
-            scores = self.scorer(torch.cat((visual, text), -1)).squeeze(-1)
+            visual, attn_img = self.image_attention(self.Q, image)
+            text, attn_txt = self.text_attention(self.Q, tokens.float(), mask)
+            if hasattr(self, 'aux_scorer'):
+                lit_scores = self.scorer(torch.cat((visual[:, :self.n_lit], text[:, :self.n_lit]), -1)).squeeze(-1)
+                aux_scores = self.aux_scorer(visual[:, self.n_lit:]).squeeze(-1)
+                scores = torch.cat((lit_scores, aux_scores), dim=1)
+            else:
+                scores = self.scorer(torch.cat((visual, text), -1)).squeeze(-1)
         return dict(proposition_scores=scores, kb_class_scores=kb_class_scores(scores, self.membership),
                 attn_img=attn_img, attn_txt=attn_txt)
 

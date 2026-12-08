@@ -62,6 +62,8 @@ def migrate_config(data: dict[str, Any]) -> dict[str, Any]:
     result = deepcopy(data)
     model = result['model']
     model.setdefault('aux_image_only', False)
+    model.setdefault('fusion', 'concat_pool')
+    model.setdefault('evidence_kv', 'separate')
     result['data'].setdefault('dataset', 'btxrd')
     model.setdefault('use_pecl', False)
     result['loss'].setdefault('class_weighting', 'csv')
@@ -166,6 +168,18 @@ def validate_config(data: dict[str, Any], schema: dict[str, Any] | None = None, 
     architecture = data['model'].get('architecture', 'legacy')
     if architecture not in {'legacy', 'pg', 'image_text_concat', 'kb_multitask'}:
         raise ValueError('Invalid model.architecture')
+    fusion = data['model'].get('fusion', 'concat_pool')
+    evidence_kv = data['model'].get('evidence_kv', 'separate')
+    if fusion not in {'concat_pool', 'token_attention'}:
+        raise ValueError("model.fusion must be 'concat_pool' or 'token_attention'")
+    if architecture not in {'image_text_concat', 'kb_multitask'} and fusion != 'concat_pool':
+        raise ValueError('model.fusion token_attention requires image_text_concat or kb_multitask')
+    if evidence_kv not in {'separate', 'joint'}:
+        raise ValueError("model.evidence_kv must be 'separate' or 'joint'")
+    if architecture != 'kb_multitask' and evidence_kv != 'separate':
+        raise ValueError('model.evidence_kv joint requires kb_multitask')
+    if evidence_kv == 'joint' and aux_image_only:
+        raise ValueError('model.evidence_kv joint is incompatible with model.aux_image_only=true')
     if architecture == 'kb_multitask':
         import math
         mt = data['loss']
@@ -198,7 +212,8 @@ def validate_config(data: dict[str, Any], schema: dict[str, Any] | None = None, 
         if architecture in {'pg', 'kb_multitask'} and data['knowledge']['text_encoder_name'] != 'ncbi/MedCPT-Query-Encoder':
             raise ValueError('PG requires MedCPT queries')
     if schema is not None:
-        schema = _deep_merge(schema, {'model': {'architecture': 'legacy', 'pg_use_text': True, 'aux_image_only': False},
+        schema = _deep_merge(schema, {'model': {'architecture': 'legacy', 'pg_use_text': True,
+            'aux_image_only': False, 'fusion': 'concat_pool', 'evidence_kv': 'separate'},
             'data': {'dataset': 'btxrd'},
             'loss': {'lit_weight': 1., 'loc_weight': 1.},
             'knowledge': {'location_query_cache': None},

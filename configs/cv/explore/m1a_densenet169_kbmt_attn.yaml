@@ -1,0 +1,5 @@
+# EXPLORE — không dùng cho kết quả luận văn đã khóa
+base: ../m1_densenet169_kbmt.yaml
+model:
+  fusion: token_attention
+  evidence_kv: joint

@@ -1,0 +1,195 @@
+"""Attention-head experiments and compatibility invariants."""
+from __future__ import annotations
+
+import inspect
+from pathlib import Path
+
+import pytest
+import torch
+from torch.nn import functional as F
+
+from btxrd.config import Config, load_config, migrate_config
+from btxrd.datasets import get_dataset_spec
+from btxrd.knowledge.permutation import permute_embeddings
+from btxrd.models.image_encoder import DenseNet169Encoder
+from btxrd.models.kb_multitask import (
+    JointFixedQueryAttention, PropositionBranch, multitask_loss,
+)
+from btxrd.models.model import BTXRDModel
+from btxrd.models.proposition_guided import TokenAttentionHead
+
+ROOT = Path(__file__).resolve().parents[1]
+EXPLORE = (
+    'k0a_densenet169_attnhead',
+    'm1a_densenet169_kbmt_attn',
+    'm1b_densenet169_kbmt_jointkv',
+)
+
+
+def _inputs(dataset: str):
+    spec = get_dataset_spec(dataset)
+    literature = 65 if dataset == 'btxrd' else 9
+    ids = [f'P{i:03d}' for i in range(literature)] + list(spec.location_ids)
+    mapping = {
+        name: [ids[i], ids[(i + len(spec.class_names)) % literature]]
+        for i, name in enumerate(spec.class_names)
+    }
+    return spec, torch.randn(len(ids), 768), ids, mapping
+
+
+@pytest.mark.parametrize('classes', [8, 9])
+@pytest.mark.parametrize('length', [64, 256])
+def test_token_attention_shape_and_padding(classes, length):
+    head = TokenAttentionHead(classes).eval()
+    image = torch.randn(2, 49, 1664)
+    tokens = torch.randn(2, length, 768)
+    mask = torch.ones(2, length, dtype=torch.bool)
+    mask[0, 41:] = False
+    with torch.no_grad():
+        result = head(image, tokens, mask)
+    assert result['logits'].shape == (2, classes)
+    assert result['diag_attn'].shape == (2, classes, 49 + length)
+    assert torch.equal(result['diag_attn'][0, :, 49 + 41:], torch.zeros_like(
+        result['diag_attn'][0, :, 49 + 41:]))
+    assert torch.allclose(result['diag_attn'].sum(-1), torch.ones(2, classes), atol=1e-6)
+
+
+def test_token_attention_has_no_knowledge_inputs_or_buffers():
+    signature = inspect.signature(TokenAttentionHead.forward)
+    assert tuple(signature.parameters) == ('self', 'image_tokens', 'text_tokens', 'text_mask')
+    names = dict(TokenAttentionHead(8).named_buffers())
+    assert not {'Q', 'A', 'membership'} & names.keys()
+
+
+@pytest.mark.parametrize('length', [64, 256])
+def test_joint_fixed_query_attention_masks_padding(length):
+    module = JointFixedQueryAttention().eval()
+    image = torch.randn(2, 49, 1664)
+    tokens = torch.randn(2, length, 768)
+    mask = torch.ones(2, length, dtype=torch.bool)
+    mask[0, 37:] = False
+    with torch.no_grad():
+        output, attn_img, attn_txt = module(torch.randn(12, 768), image, tokens, mask)
+    assert output.shape == (2, 12, 768)
+    assert attn_img.shape == (2, 8, 12, 49)
+    assert attn_txt.shape == (2, 8, 12, length)
+    assert torch.equal(attn_txt[0, :, :, 37:], torch.zeros_like(attn_txt[0, :, :, 37:]))
+    total = torch.cat((attn_img, attn_txt), dim=-1).sum(-1)
+    assert torch.allclose(total, torch.ones_like(total), atol=1e-6)
+
+
+@pytest.mark.parametrize('dataset', ['btxrd', 'mimic9'])
+def test_joint_m2_permutation_preserves_case_queries_and_membership(dataset):
+    spec, original, ids, mapping = _inputs(dataset)
+    seed = 17
+    permuted, _ = permute_embeddings(original[:65] if dataset == 'btxrd' else original[:9], ids[:65] if dataset == 'btxrd' else ids[:9], seed)
+    n_lit = permuted.shape[0]
+    queries = torch.cat((permuted, original[n_lit:]))
+    baseline = PropositionBranch(original, mapping, ids, dataset=spec.name, evidence_kv='joint')
+    branch = PropositionBranch(queries, mapping, ids, dataset=spec.name, evidence_kv='joint')
+    assert torch.equal(branch.Q[:n_lit], permuted)
+    assert torch.equal(branch.Q[n_lit:], original[n_lit:])
+    assert torch.equal(branch.membership, baseline.membership)
+    assert tuple(branch.Q.shape) == (len(ids), 768)
+
+
+def _load_explore(dataset, name, config_overrides, output_dir):
+    folder = 'cv' if dataset == 'btxrd' else dataset
+    path = ROOT / 'configs' / folder / 'explore' / f'{name}.yaml'
+    cfg = load_config(path, config_overrides(output_dir=output_dir, run_name=name))
+    return cfg
+
+
+@pytest.mark.parametrize('dataset', ['btxrd', 'mimic9'])
+@pytest.mark.parametrize('name', EXPLORE)
+def test_one_cpu_train_step_and_encoder_gradient(
+        dataset, name, config_overrides, tmp_path, monkeypatch):
+    from test_integration import TinyImageEncoder
+
+    monkeypatch.setattr('btxrd.models.model.DenseNet169Encoder', TinyImageEncoder)
+    cfg = _load_explore(dataset, name, config_overrides, tmp_path)
+    spec, queries, ids, mapping = _inputs(dataset)
+    model = BTXRDModel(cfg, queries, mapping, ids, pretrained=False)
+    length = cfg.text.max_length
+    image = torch.randn(2, 3, 32, 32)
+    tokens = torch.randn(2, length, 768)
+    mask = torch.ones(2, length, dtype=torch.bool)
+    mask[0, -1] = False
+    labels = torch.tensor([0, 1])
+    output = model(image, text_tokens=tokens, text_mask=mask)
+    if cfg.model.architecture == 'kb_multitask':
+        model.proposition_branch.location_mask[:] = True
+        locations = torch.zeros(2, spec.n_aux if hasattr(spec, 'n_aux') else len(spec.location_ids))
+        loss, _ = multitask_loss(output, labels, model.proposition_branch, locations, cfg.loss)
+    else:
+        loss = F.cross_entropy(output['logits'], labels)
+    assert torch.isfinite(loss)
+    loss.backward()
+    gradient = model.image_encoder.channel_scale.grad
+    assert gradient is not None and gradient.count_nonzero() > 0
+
+
+def test_m1a_checkpoint_round_trip(config_overrides, tmp_path, monkeypatch):
+    from test_integration import TinyImageEncoder
+
+    monkeypatch.setattr('btxrd.models.model.DenseNet169Encoder', TinyImageEncoder)
+    cfg = _load_explore('btxrd', 'm1a_densenet169_kbmt_attn', config_overrides, tmp_path)
+    _, queries, ids, mapping = _inputs('btxrd')
+    torch.manual_seed(7)
+    model = BTXRDModel(cfg, queries, mapping, ids, pretrained=False).eval()
+    image = torch.randn(2, 3, 32, 32)
+    tokens = torch.randn(2, 64, 768)
+    mask = torch.ones(2, 64, dtype=torch.bool)
+    with torch.no_grad():
+        expected = model(image, text_tokens=tokens, text_mask=mask)
+    path = tmp_path / 'm1a.pt'
+    torch.save(model.state_dict(), path)
+    restored = BTXRDModel(cfg, queries, mapping, ids, pretrained=False).eval()
+    restored.load_state_dict(torch.load(path, map_location='cpu', weights_only=True))
+    with torch.no_grad():
+        observed = restored(image, text_tokens=tokens, text_mask=mask)
+    assert torch.equal(observed['logits'], expected['logits'])
+
+
+def test_old_checkpoint_config_defaults(config_overrides):
+    cfg = load_config(ROOT / 'configs/cv/k0_densenet169_imgtxt.yaml',
+                      config_overrides(), require_training_assets=False).to_dict()
+    cfg['model'].pop('fusion')
+    cfg['model'].pop('evidence_kv')
+    migrated = migrate_config(cfg)
+    assert migrated['model']['fusion'] == 'concat_pool'
+    assert migrated['model']['evidence_kv'] == 'separate'
+    assert Config(migrated).model.fusion == 'concat_pool'
+
+
+@pytest.mark.parametrize('dataset', ['btxrd', 'mimic9'])
+def test_explore_parameter_counts(dataset, config_overrides, tmp_path, monkeypatch):
+    from test_integration import TinyImageEncoder
+
+    monkeypatch.setattr('btxrd.models.model.DenseNet169Encoder', TinyImageEncoder)
+    _, queries, ids, mapping = _inputs(dataset)
+    encoder = sum(parameter.numel() for parameter in DenseNet169Encoder(pretrained=False).parameters())
+    for name in EXPLORE:
+        cfg = _load_explore(dataset, name, config_overrides, tmp_path)
+        model = BTXRDModel(cfg, queries, mapping, ids, pretrained=False)
+        diagnosis = sum(parameter.numel() for parameter in model.concat.parameters())
+        proposition = (sum(parameter.numel() for parameter in model.proposition_branch.parameters())
+                       if hasattr(model, 'proposition_branch') else 0)
+        print(f'{dataset} {name}: encoder={encoder}, diagnosis={diagnosis}, proposition={proposition}')
+        assert encoder > 0 and diagnosis > 0 and proposition >= 0
+
+
+@pytest.mark.parametrize('overrides, message', [
+    ({'model.fusion': 'token_attention'}, 'requires image_text_concat'),
+    ({'model.evidence_kv': 'joint'}, 'requires kb_multitask'),
+])
+def test_experiment_switch_validation(overrides, message, config_overrides):
+    values = config_overrides(**overrides)
+    with pytest.raises(ValueError, match=message):
+        load_config(ROOT / 'configs/cv/b0_densenet169.yaml', values)
+
+
+def test_joint_rejects_aux_image_only():
+    _, queries, ids, mapping = _inputs('btxrd')
+    with pytest.raises(ValueError, match='aux_image_only'):
+        PropositionBranch(queries, mapping, ids, aux_image_only=True, evidence_kv='joint')

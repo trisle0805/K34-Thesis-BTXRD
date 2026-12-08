@@ -30,20 +30,25 @@ class BTXRDModel(nn.Module):
         feature_dim = getattr(self.image_encoder, 'global_dim', IMAGE_FEATURE_DIM)
         self.architecture = cfg.get_path('model.architecture', 'legacy')
         if self.architecture != 'legacy':
-            from btxrd.models.proposition_guided import PropositionGuided, ImageTextConcat
+            from btxrd.models.proposition_guided import PropositionGuided, ImageTextConcat, TokenAttentionHead
             if feature_dim != 1664:
                 raise ValueError('PG and image_text_concat require DenseNet169 features')
             if self.architecture == 'pg':
                 self.pg = PropositionGuided(text_embeddings, class_to_ids, kb_ids,
                     use_text=cfg.get_path('model.pg_use_text', True), pooling=cfg.model.aggregation)
             elif self.architecture in {'image_text_concat', 'kb_multitask'}:
-                self.concat = ImageTextConcat()
-                if len(spec.class_names) != len(CLASS_NAMES):
-                    self.concat.classifier = nn.Linear(1920, len(spec.class_names))
+                self.token_attention = cfg.get_path('model.fusion', 'concat_pool') == 'token_attention'
+                if self.token_attention:
+                    self.concat = TokenAttentionHead(len(spec.class_names))
+                else:
+                    self.concat = ImageTextConcat()
+                    if len(spec.class_names) != len(CLASS_NAMES):
+                        self.concat.classifier = nn.Linear(1920, len(spec.class_names))
                 if self.architecture == 'kb_multitask':
                     from btxrd.models.kb_multitask import PropositionBranch
                     self.proposition_branch = PropositionBranch(text_embeddings, class_to_ids, kb_ids,
-                        dataset=spec.name, aux_image_only=cfg.get_path('model.aux_image_only', False))
+                        dataset=spec.name, aux_image_only=cfg.get_path('model.aux_image_only', False),
+                        evidence_kv=cfg.get_path('model.evidence_kv', 'separate'))
             else:
                 raise ValueError('Unknown architecture')
             return
@@ -110,12 +115,18 @@ class BTXRDModel(nn.Module):
                 feature_map = feature_map.flatten(2).transpose(1, 2)
             return self.pg(feature_map, text_tokens, text_mask)
         if self.architecture == 'kb_multitask':
-            result = self.concat(z_img, text_tokens, text_mask)
             if feature_map.ndim == 4:
                 feature_map = feature_map.flatten(2).transpose(1, 2)
+            result = (self.concat(feature_map, text_tokens, text_mask)
+                      if self.token_attention
+                      else self.concat(z_img, text_tokens, text_mask))
             result.update(self.proposition_branch(feature_map, text_tokens, text_mask))
             return result
         if self.architecture == 'image_text_concat':
+            if self.token_attention:
+                if feature_map.ndim == 4:
+                    feature_map = feature_map.flatten(2).transpose(1, 2)
+                return self.concat(feature_map, text_tokens, text_mask)
             return self.concat(z_img, text_tokens, text_mask)
         fusion_features = [z_img]
         result: dict[str, torch.Tensor | None] = {"z_img": z_img}

@@ -65,6 +65,8 @@ metadata:
   dropout: 0.2
 model:
   aux_image_only: false
+  fusion: concat_pool
+  evidence_kv: separate
   knowledge_decoder: global
   residual_knowledge_logits: false
   skelex:

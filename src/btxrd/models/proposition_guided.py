@@ -78,6 +78,42 @@ def validate_text(tokens, mask):
         raise ValueError('Patient tokens must be finite')
 
 
+class TokenAttentionHead(nn.Module):
+    """Class-query attention over projected image and patient-text tokens."""
+    def __init__(self, num_classes: int):
+        super().__init__()
+        if num_classes < 1:
+            raise ValueError('num_classes must be positive')
+        self.image = nn.Sequential(nn.Linear(1664, 768), nn.LayerNorm(768))
+        self.text = nn.Sequential(nn.Linear(768, 768), nn.LayerNorm(768))
+        self.type_embedding = nn.Parameter(torch.zeros(2, 768))
+        self.class_embedding = nn.Parameter(torch.empty(num_classes, 768))
+        nn.init.normal_(self.class_embedding, mean=0., std=.02)
+        self.attention = nn.MultiheadAttention(768, 8, dropout=.1, batch_first=True)
+        self.dropout = nn.Dropout(.1)
+        self.norm = nn.LayerNorm(768)
+        self.classifier = nn.Linear(768, 1)
+
+    def forward(self, image_tokens, text_tokens, text_mask):
+        validate_text(text_tokens, text_mask)
+        if (image_tokens.ndim != 3 or image_tokens.shape[-1] != 1664
+                or image_tokens.shape[0] != text_tokens.shape[0]):
+            raise ValueError('Image tokens must have shape BxNx1664 and match the patient batch')
+        if not torch.isfinite(image_tokens).all():
+            raise ValueError('Image tokens must be finite')
+        visual = self.image(image_tokens) + self.type_embedding[0]
+        text = self.text(text_tokens.float()) + self.type_embedding[1]
+        tokens = torch.cat((visual, text), dim=1)
+        image_mask = torch.zeros(image_tokens.shape[:2], dtype=torch.bool, device=text_mask.device)
+        padding_mask = torch.cat((image_mask, ~text_mask), dim=1)
+        queries = self.class_embedding.unsqueeze(0).expand(tokens.shape[0], -1, -1)
+        attended, weights = self.attention(
+            queries, tokens, tokens, key_padding_mask=padding_mask,
+            need_weights=True, average_attn_weights=True)
+        hidden = self.norm(queries + self.dropout(attended))
+        return {'logits': self.classifier(hidden).squeeze(-1), 'diag_attn': weights}
+
+
 class ImageTextConcat(nn.Module):
     def __init__(self):
         super().__init__()

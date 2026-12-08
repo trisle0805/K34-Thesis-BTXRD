@@ -1,0 +1,4 @@
+# EXPLORE — không dùng cho kết quả luận văn đã khóa
+base: ../k0_densenet169_imgtxt.yaml
+model:
+  fusion: token_attention
