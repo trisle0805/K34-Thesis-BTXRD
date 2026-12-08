@@ -1,5 +1,4 @@
 # EXPLORE — không dùng cho kết quả luận văn đã khóa
 base: ../m1_densenet169_kbmt.yaml
 model:
-  aux_image_only: false
   evidence_kv: joint

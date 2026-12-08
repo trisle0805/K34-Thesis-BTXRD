@@ -178,8 +178,6 @@ def validate_config(data: dict[str, Any], schema: dict[str, Any] | None = None, 
         raise ValueError("model.evidence_kv must be 'separate' or 'joint'")
     if architecture != 'kb_multitask' and evidence_kv != 'separate':
         raise ValueError('model.evidence_kv joint requires kb_multitask')
-    if evidence_kv == 'joint' and aux_image_only:
-        raise ValueError('model.evidence_kv joint is incompatible with model.aux_image_only=true')
     if architecture == 'kb_multitask':
         import math
         mt = data['loss']

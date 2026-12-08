@@ -14,11 +14,17 @@ Các cấu hình trong `configs/cv/explore/` và `configs/mimic9/explore/` có g
 
 Giá trị mặc định vẫn là `fusion: concat_pool` và `evidence_kv: separate`.
 Các checkpoint cũ được migration sang hai giá trị này khi resume hoặc predict.
+Với MIMIC9, `m1a` và `m1b` kế thừa `aux_image_only: true` từ protocol chính
+thức: các mệnh đề CheXpert/case chỉ được chấm điểm từ token ảnh, giống M1
+MIMIC9, dù K/V chung vẫn được dựng theo kiến trúc `joint`.
 
 ## Chạy MIMIC9 fold 0 trong Colab
 
 Ví dụ dưới đây chỉ mô tả vị trí asset bằng biến shell; toàn bộ đường dẫn thực tế
 được truyền qua `--set`. Thay các giá trị trong `MIMIC_ASSETS` và `OUTPUT_ROOT`.
+`paths.splits_csv` của fold 0 phải trỏ đúng file split mà notebook MIMIC9 hiện
+tại sinh cho fold 0 (cùng file `cv_folds_mimic9_grouped.csv`); không tạo một file
+split MIMIC9 mới chỉ cho thử nghiệm này.
 
 ```bash
 export MIMIC_ASSETS="/content/drive/MyDrive/Cao học/<thư-mục-MIMIC9>"
@@ -114,10 +120,11 @@ DenseNet-169 thật (`pretrained=False`); nhánh/đầu được khởi tạo t�
 | BTXRD | m1a_densenet169_kbmt_attn | 12,484,480 | 4,244,737 | 4,527,873 |
 | BTXRD | m1b_densenet169_kbmt_jointkv | 12,484,480 | 212,744 | 4,527,873 |
 | MIMIC9 | k0a_densenet169_attnhead | 12,484,480 | 4,245,505 | 0 |
-| MIMIC9 | m1a_densenet169_kbmt_attn | 12,484,480 | 4,245,505 | 4,527,873 |
-| MIMIC9 | m1b_densenet169_kbmt_jointkv | 12,484,480 | 214,665 | 4,527,873 |
+| MIMIC9 | m1a_densenet169_kbmt_attn | 12,484,480 | 4,245,505 | 4,724,994 |
+| MIMIC9 | m1b_densenet169_kbmt_jointkv | 12,484,480 | 214,665 | 4,724,994 |
 
 MIMIC9 có thêm một lớp, nên đầu chẩn đoán tăng đúng 768 tham số lớp query và
 một bias Linear của classifier dùng chung (hoặc số khác biệt tương ứng ở đầu
-cũ). Query nhánh mệnh đề lưu dưới dạng buffer, không tính trong bảng tham số
-huấn luyện được.
+cũ). Nhánh MIMIC9 M1a/M1b có thêm `aux_scorer` 197,121 tham số vì giữ
+`aux_image_only: true`. Query nhánh mệnh đề lưu dưới dạng buffer, không tính
+trong bảng tham số huấn luyện được.

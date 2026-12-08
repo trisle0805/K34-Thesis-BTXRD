@@ -189,7 +189,25 @@ def test_experiment_switch_validation(overrides, message, config_overrides):
         load_config(ROOT / 'configs/cv/b0_densenet169.yaml', values)
 
 
-def test_joint_rejects_aux_image_only():
-    _, queries, ids, mapping = _inputs('btxrd')
-    with pytest.raises(ValueError, match='aux_image_only'):
-        PropositionBranch(queries, mapping, ids, aux_image_only=True, evidence_kv='joint')
+def test_joint_aux_image_only_masks_text_and_gradients(config_overrides, tmp_path):
+    _, queries, ids, mapping = _inputs('mimic9')
+    branch = PropositionBranch(
+        queries, mapping, ids, dataset='mimic9',
+        aux_image_only=True, evidence_kv='joint').eval()
+    image = torch.randn(2, 49, 1664, requires_grad=True)
+    tokens = torch.randn(2, 64, 768, requires_grad=True)
+    mask = torch.ones(2, 64, dtype=torch.bool)
+    mask[0, -3:] = False
+    output = branch(image, tokens, mask)
+    case_weights = output['attn_txt'][:, :, branch.n_lit:, :]
+    assert torch.equal(case_weights, torch.zeros_like(case_weights))
+    case_image_mass = output['attn_img'][:, :, branch.n_lit:, :].sum(-1)
+    assert torch.allclose(case_image_mass, torch.ones_like(case_image_mass), atol=1e-6)
+    text_gradient, image_gradient = torch.autograd.grad(
+        output['proposition_scores'][:, branch.n_lit:].sum(),
+        (tokens, image))
+    assert torch.equal(text_gradient, torch.zeros_like(text_gradient))
+    assert image_gradient.count_nonzero() > 0
+    for name in ('m1a_densenet169_kbmt_attn', 'm1b_densenet169_kbmt_jointkv'):
+        cfg = _load_explore('mimic9', name, config_overrides, tmp_path)
+        assert cfg.model.aux_image_only is True

@@ -21,8 +21,12 @@ class JointFixedQueryAttention(nn.Module):
         self.dropout = nn.Dropout(.1)
         self.norm = nn.LayerNorm(768)
 
-    def forward(self, queries, image, tokens, mask):
+    def forward(self, queries, image, tokens, mask, image_only_rows=None):
         validate_text(tokens, mask)
+        if image_only_rows is not None:
+            if (image_only_rows.dtype != torch.bool
+                    or image_only_rows.shape != (queries.shape[0],)):
+                raise ValueError('image_only_rows must be a boolean tensor aligned to queries')
         batch, image_length, _ = image.shape
         length = image_length + tokens.shape[1]
         key = torch.cat((self.image_key(image), self.text_key(tokens.float())), dim=1)
@@ -34,6 +38,13 @@ class JointFixedQueryAttention(nn.Module):
         padding = torch.cat((torch.zeros(batch, image_length, dtype=torch.bool, device=mask.device),
                              ~mask), dim=1)
         scores = scores.masked_fill(padding[:, None, None, :], float('-inf'))
+        if image_only_rows is not None:
+            text_columns = torch.cat((
+                torch.zeros(image_length, dtype=torch.bool, device=image_only_rows.device),
+                torch.ones(tokens.shape[1], dtype=torch.bool, device=image_only_rows.device),
+            ))
+            image_only = image_only_rows[:, None] & text_columns[None, :]
+            scores = scores.masked_fill(image_only[None, None, :, :], float('-inf'))
         weights = scores.softmax(-1)
         context = torch.matmul(weights, value).transpose(1, 2).reshape(batch, queries.shape[0], 768)
         output = self.norm(queries + self.dropout(self.output(context)))
@@ -91,8 +102,6 @@ class PropositionBranch(nn.Module):
             self.text_attention = FixedQueryAttention(768)
             scorer_dim = 1536
         elif evidence_kv == 'joint':
-            if aux_image_only:
-                raise ValueError('joint evidence_kv is incompatible with aux_image_only')
             self.joint_attention = JointFixedQueryAttention()
             scorer_dim = 768
         else:
@@ -104,8 +113,17 @@ class PropositionBranch(nn.Module):
     def forward(self, image, tokens, mask):
         validate_text(tokens, mask)
         if self.evidence_kv == 'joint':
-            features, attn_img, attn_txt = self.joint_attention(self.Q, image, tokens, mask)
-            scores = self.scorer(features).squeeze(-1)
+            image_only_rows = (torch.tensor(
+                [False] * self.n_lit + [True] * self.n_aux,
+                dtype=torch.bool, device=self.Q.device) if hasattr(self, 'aux_scorer') else None)
+            features, attn_img, attn_txt = self.joint_attention(
+                self.Q, image, tokens, mask, image_only_rows)
+            if hasattr(self, 'aux_scorer'):
+                lit_scores = self.scorer(features[:, :self.n_lit]).squeeze(-1)
+                aux_scores = self.aux_scorer(features[:, self.n_lit:]).squeeze(-1)
+                scores = torch.cat((lit_scores, aux_scores), dim=1)
+            else:
+                scores = self.scorer(features).squeeze(-1)
         else:
             visual, attn_img = self.image_attention(self.Q, image)
             text, attn_txt = self.text_attention(self.Q, tokens.float(), mask)
