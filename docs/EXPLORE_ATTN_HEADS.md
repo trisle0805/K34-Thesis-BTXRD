@@ -127,4 +127,32 @@ MIMIC9 có thêm một lớp, nên đầu chẩn đoán tăng đúng 768 tham s�
 một bias Linear của classifier dùng chung (hoặc số khác biệt tương ứng ở đầu
 cũ). Nhánh MIMIC9 M1a/M1b có thêm `aux_scorer` 197,121 tham số vì giữ
 `aux_image_only: true`. Query nhánh mệnh đề lưu dưới dạng buffer, không tính
+
+## Explore heads (vòng thử nghiệm 1)
+
+Ba cờ mới đều mặc định tắt để không ảnh hưởng B0, K0, M1–M4, các cấu hình
+`k0a/m1a/m1b` và MIMIC9:
+
+- `model.fusion: csra`: attention residual theo lớp trên token ảnh, giữ nguyên
+  đầu concat và nhánh proposition. Điều chỉnh bằng `model.csra.lam` và
+  `model.csra.temperature`; không thêm tham số học được.
+- `model.fusion: eca_gap`: ECA một chiều trước head concat. Với cổng hằng số
+  theo kênh, thao tác tương đương áp dụng ECA sau GAP; chỉ thêm 5 trọng số
+  kernel.
+- `train.ema.enabled: true`: theo dõi EMA của mọi tensor float trong
+  `state_dict`, thêm `best_ema.pt` và cột `val_ema_*` nhưng không đổi tối ưu
+  hoặc `best.pt`.
+
+Sáu config trong `configs/cv/explore/`:
+
+| Config | Thay đổi |
+|---|---|
+| `k0c_densenet169_csra.yaml` | K0 + CSRA |
+| `m1c_densenet169_kbmt_csra.yaml` | M1 + CSRA |
+| `k0e_densenet169_eca.yaml` | K0 + ECA-GAP |
+| `m1e_densenet169_kbmt_eca.yaml` | M1 + ECA-GAP |
+| `k0r_densenet169_r384.yaml` | K0 ở 384, batch 16, accum 2 |
+| `m1r_densenet169_kbmt_r384.yaml` | M1 ở 384, batch 16, accum 2 |
+
+Tất cả sáu config bật EMA. Hai config `r384` giữ nguyên đầu concat. Query nhánh mệnh đề lưu dưới dạng buffer, không tính
 trong bảng tham số huấn luyện được.

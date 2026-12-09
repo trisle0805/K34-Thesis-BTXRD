@@ -67,6 +67,9 @@ model:
   aux_image_only: false
   fusion: concat_pool
   evidence_kv: separate
+  csra:
+    lam: 0.1
+    temperature: 1.0
   knowledge_decoder: global
   residual_knowledge_logits: false
   skelex:
@@ -188,6 +191,9 @@ train:
   step_size: auto
   gamma: auto
   amp: true
+  ema:
+    enabled: false
+    decay: 0.999
   early_stopping:
     enabled: false
     patience: 15

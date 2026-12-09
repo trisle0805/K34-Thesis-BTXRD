@@ -115,12 +115,52 @@ class TokenAttentionHead(nn.Module):
 
 
 class ImageTextConcat(nn.Module):
-    def __init__(self):
+    def __init__(self, num_classes: int = 8):
         super().__init__()
         self.text = nn.Sequential(nn.Linear(768, 256), nn.LayerNorm(256))
-        self.classifier = nn.Linear(1920, 8)
+        self.classifier = nn.Linear(1920, num_classes)
 
     def forward(self, image, tokens, mask):
         validate_text(tokens, mask)
         pooled = (tokens.float() * mask[..., None]).sum(1) / mask.sum(1, keepdim=True)
         return {'logits': self.classifier(torch.cat((image, self.text(pooled)), -1))}
+
+
+class CSRAImageTextConcat(ImageTextConcat):
+    """Class-specific residual attention over the image tokens."""
+    def __init__(self, num_classes: int = 8, *, lam: float = .1, temperature: float = 1.):
+        super().__init__(num_classes)
+        self.lam = lam
+        self.temperature = temperature
+
+    def forward(self, image_tokens, tokens, mask):
+        validate_text(tokens, mask)
+        if (image_tokens.ndim != 3 or image_tokens.shape[-1] != 1664
+                or image_tokens.shape[0] != tokens.shape[0]):
+            raise ValueError('Image tokens must have shape BxNx1664 and match the patient batch')
+        pooled = (tokens.float() * mask[..., None]).sum(1) / mask.sum(1, keepdim=True)
+        image = image_tokens.mean(dim=1)
+        base = self.classifier(torch.cat((image, self.text(pooled)), dim=-1))
+        image_weight = self.classifier.weight[:, :1664]
+        scores = torch.einsum('cd,bnd->bcn', image_weight, image_tokens)
+        attention = (self.temperature * scores).softmax(dim=-1)
+        attention_logits = (attention * scores).sum(dim=-1)
+        return {
+            'logits': base + self.lam * attention_logits,
+            'diag_attn': attention,
+        }
+
+
+class ECAGapImageTextConcat(ImageTextConcat):
+    """ECA channel gating applied after global average pooling."""
+    def __init__(self, num_classes: int = 8, kernel_size: int = 5):
+        super().__init__(num_classes)
+        self.eca = nn.Conv1d(1, 1, kernel_size, padding=kernel_size // 2, bias=False)
+
+    def forward(self, image, tokens, mask):
+        validate_text(tokens, mask)
+        # For a channel-constant ECA gate, applying ECA before GAP is identical:
+        # E[x_c * gate_c] = E[x_c] * gate_c, because the gate is fixed across pixels.
+        gate = torch.sigmoid(self.eca(image.unsqueeze(1))).squeeze(1)
+        pooled = (tokens.float() * mask[..., None]).sum(1) / mask.sum(1, keepdim=True)
+        return {'logits': self.classifier(torch.cat((image * gate, self.text(pooled)), -1))}

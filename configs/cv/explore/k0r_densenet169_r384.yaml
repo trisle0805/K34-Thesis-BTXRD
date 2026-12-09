@@ -1,0 +1,9 @@
+# EXPLORE — không dùng cho kết quả luận văn đã khóa
+base: ../k0_densenet169_imgtxt.yaml
+data:
+  input_size: 384
+  batch_size: 16
+train:
+  grad_accum: 2
+  ema:
+    enabled: true

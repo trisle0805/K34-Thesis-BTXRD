@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator, Mapping, MutableMapping
 from copy import deepcopy
 from pathlib import Path
@@ -63,6 +64,9 @@ def migrate_config(data: dict[str, Any]) -> dict[str, Any]:
     model = result['model']
     model.setdefault('aux_image_only', False)
     model.setdefault('fusion', 'concat_pool')
+    csra = model.setdefault('csra', {})
+    csra.setdefault('lam', 0.1)
+    csra.setdefault('temperature', 1.0)
     model.setdefault('evidence_kv', 'separate')
     result['data'].setdefault('dataset', 'btxrd')
     model.setdefault('use_pecl', False)
@@ -87,6 +91,9 @@ def migrate_config(data: dict[str, Any]) -> dict[str, Any]:
     defaults = {'recipe': recipe_name, **recipes[recipe_name]['train']}
     for key, value in defaults.items():
         result['train'].setdefault(key, value)
+    ema = result['train'].setdefault('ema', {})
+    ema.setdefault('enabled', False)
+    ema.setdefault('decay', 0.999)
     return result
 
 
@@ -152,8 +159,9 @@ def _apply_overrides(data: dict[str, Any], overrides: dict[str, Any] | list[str]
 
 
 def _require_positive(name: str, value: Any, allow_zero: bool = False) -> None:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        raise ValueError(f"{name} must be numeric")
+    if (not isinstance(value, (int, float)) or isinstance(value, bool)
+            or not math.isfinite(value)):
+        raise ValueError(f"{name} must be finite and numeric")
     if value < 0 if allow_zero else value <= 0:
         comparator = ">= 0" if allow_zero else "> 0"
         raise ValueError(f"{name} must be {comparator}")
@@ -170,16 +178,20 @@ def validate_config(data: dict[str, Any], schema: dict[str, Any] | None = None, 
         raise ValueError('Invalid model.architecture')
     fusion = data['model'].get('fusion', 'concat_pool')
     evidence_kv = data['model'].get('evidence_kv', 'separate')
-    if fusion not in {'concat_pool', 'token_attention'}:
-        raise ValueError("model.fusion must be 'concat_pool' or 'token_attention'")
+    if fusion not in {'concat_pool', 'token_attention', 'csra', 'eca_gap'}:
+        raise ValueError("model.fusion must be 'concat_pool', 'token_attention', 'csra', or 'eca_gap'")
     if architecture not in {'image_text_concat', 'kb_multitask'} and fusion != 'concat_pool':
-        raise ValueError('model.fusion token_attention requires image_text_concat or kb_multitask')
+        raise ValueError(f'model.fusion {fusion} requires image_text_concat or kb_multitask')
+    if fusion in {'csra', 'eca_gap'} and data['model']['backbone'] != 'densenet169':
+        raise ValueError(f'model.fusion {fusion} requires densenet169')
+    csra = data['model'].get('csra', {'lam': 0.1, 'temperature': 1.0})
+    _require_positive('model.csra.lam', csra['lam'], allow_zero=True)
+    _require_positive('model.csra.temperature', csra['temperature'])
     if evidence_kv not in {'separate', 'joint'}:
         raise ValueError("model.evidence_kv must be 'separate' or 'joint'")
     if architecture != 'kb_multitask' and evidence_kv != 'separate':
         raise ValueError('model.evidence_kv joint requires kb_multitask')
     if architecture == 'kb_multitask':
-        import math
         mt = data['loss']
         for key in ('lit_weight', 'loc_weight'):
             value = mt.get(key)
@@ -211,7 +223,8 @@ def validate_config(data: dict[str, Any], schema: dict[str, Any] | None = None, 
             raise ValueError('PG requires MedCPT queries')
     if schema is not None:
         schema = _deep_merge(schema, {'model': {'architecture': 'legacy', 'pg_use_text': True,
-            'aux_image_only': False, 'fusion': 'concat_pool', 'evidence_kv': 'separate'},
+            'aux_image_only': False, 'fusion': 'concat_pool',
+            'csra': {'lam': 0.1, 'temperature': 1.0}, 'evidence_kv': 'separate'},
             'data': {'dataset': 'btxrd'},
             'loss': {'lit_weight': 1., 'loc_weight': 1.},
             'knowledge': {'location_query_cache': None},
@@ -251,6 +264,13 @@ def validate_config(data: dict[str, Any], schema: dict[str, Any] | None = None, 
     train_cfg = data["train"]
     data_cfg = data["data"]
     metadata = data["metadata"]
+    ema = train_cfg.get('ema', {'enabled': False, 'decay': 0.999})
+    if not isinstance(ema['enabled'], bool):
+        raise ValueError('train.ema.enabled must be a boolean')
+    decay = ema['decay']
+    if (not isinstance(decay, (int, float)) or isinstance(decay, bool)
+            or not 0 < decay < 1):
+        raise ValueError('train.ema.decay must satisfy 0 < decay < 1')
 
     if model['backbone'] not in {'densenet169', 'skelex', 'resnet50', 'efficientnet_b3', 'vit_b16', 'biomedclip_vitb16'}:
         raise ValueError('Unsupported model.backbone')

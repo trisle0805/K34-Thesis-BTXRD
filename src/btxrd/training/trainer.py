@@ -24,6 +24,7 @@ from btxrd.knowledge.permutation import permute_embeddings
 from btxrd.losses.contrastive import PrototypeContrastiveLoss
 from btxrd.models.model import BTXRDModel
 from btxrd.training.checkpoint import load_checkpoint, save_checkpoint
+from btxrd.training.ema import ModelEMA
 from btxrd.training.metrics import compute_metrics
 from btxrd.training.predict import _ARCHITECTURE_KEYS
 from btxrd.utils.io import environment_info, git_commit, sha256_file, write_json
@@ -43,6 +44,7 @@ _RESUME_PROTOCOL_KEYS = (
     "train.gamma",
     "train.amp",
     "train.early_stopping",
+    "train.ema",
     "data.augmentation",
     "data.batch_size",
 )
@@ -104,13 +106,20 @@ def _completed_resume_result(cfg, checkpoint: dict[str, Any], run_dir: Path) -> 
     )
     if not stopped_early and next_epoch < cfg.train.epochs:
         return None
-    return {
+    result = {
         "run_dir": str(run_dir),
         "best_epoch": int(checkpoint.get("best_epoch", -1)),
         "best_val_macro_f1": float(checkpoint["best_val_macro_f1"]),
         "epochs_ran": len(history),
         "stopped_early": stopped_early,
     }
+    if checkpoint.get("config", {}).get("train", {}).get("ema", {}).get("enabled", False):
+        result.update(
+            best_ema_epoch=int(checkpoint.get("best_ema_epoch", -1)),
+            best_ema_val_macro_f1=float(
+                checkpoint.get("best_ema_val_macro_f1", float("-inf"))),
+        )
+    return result
 
 
 def _prepare_run_dir(cfg) -> Path:
@@ -187,7 +196,8 @@ def _build_model_inputs(cfg, checkpoint: dict[str, Any] | None = None):
     return embeddings, kb.ids, kb.class_to_ids, kb.sha256
 
 
-def _run_epoch(model, loader, device, ce_loss, con_loss, cfg, optimizer=None, scaler=None, scheduler=None) -> dict[str, float]:
+def _run_epoch(model, loader, device, ce_loss, con_loss, cfg, optimizer=None, scaler=None,
+               scheduler=None, ema: ModelEMA | None = None) -> dict[str, float]:
     training = optimizer is not None
     model.train(training)
     totals = {"loss_ce": 0.0, "loss_con": 0.0, "loss_total": 0.0}
@@ -236,6 +246,8 @@ def _run_epoch(model, loader, device, ce_loss, con_loss, cfg, optimizer=None, sc
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.clip_grad_norm)
                 scaler.step(optimizer)
+                if ema is not None:
+                    ema.update(model)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
                 if scheduler is not None:
@@ -330,13 +342,34 @@ def train(cfg) -> dict[str, Any]:
         history = list(resume_checkpoint.get("history", []))
         restore_rng_state(resume_checkpoint["rng_state"])
 
+    ema = ModelEMA(model, float(cfg.train.ema.decay)) if cfg.train.ema.enabled else None
+    best_ema_metric = float("-inf")
+    best_ema_epoch = -1
+    if ema is not None and resume_checkpoint:
+        if 'ema_state' not in resume_checkpoint or 'ema_updates' not in resume_checkpoint:
+            raise ValueError('EMA resume checkpoint is missing ema_state or ema_updates')
+        ema.load_state_dict(resume_checkpoint["ema_state"], int(resume_checkpoint["ema_updates"]))
+        best_ema_metric = float(resume_checkpoint.get("best_ema_val_macro_f1", float("-inf")))
+        best_ema_epoch = int(resume_checkpoint.get("best_ema_epoch", -1))
+    elif ema is not None:
+        best_ema_metric = float("-inf")
+
     (run_dir / "config_resolved.yaml").write_text(yaml.safe_dump(actual_config, sort_keys=False, allow_unicode=True), encoding="utf-8")
     stopped_early = False
     for epoch in range(start_epoch, cfg.train.epochs):
         lr = optimizer.param_groups[0]["lr"]
         train_metrics = _run_epoch(model, data.loaders["train"], device, ce_loss, con_loss, cfg, optimizer, scaler,
-                       scheduler if cfg.train.recipe in {'skelex', 'vit'} else None)
+                       scheduler if cfg.train.recipe in {'skelex', 'vit'} else None, ema)
         val_metrics = _run_epoch(model, data.loaders["val"], device, ce_loss, con_loss, cfg)
+        if ema is not None:
+            rng_before_ema_validation = capture_rng_state()
+            try:
+                val_ema_metrics = _run_epoch(
+                    ema.model, data.loaders["val"], device, ce_loss, con_loss, cfg)
+            finally:
+                restore_rng_state(rng_before_ema_validation)
+        else:
+            val_ema_metrics = None
         row = {"epoch": epoch, "lr": lr}
         if cfg.train.recipe in {'skelex', 'vit'}:
             row['lr'] = max(optimizer.param_groups, key=lambda group: group['layer_id'])['lr']
@@ -344,6 +377,8 @@ def train(cfg) -> dict[str, Any]:
             row['knowledge_logit_scale'] = float(model.knowledge_logit_scale.detach())
         row.update({f"train_{key}": value for key, value in train_metrics.items()})
         row.update({f"val_{key}": value for key, value in val_metrics.items()})
+        if val_ema_metrics is not None:
+            row.update({f"val_ema_{key}": value for key, value in val_ema_metrics.items()})
         history.append(row)
         pd.DataFrame(history).to_csv(run_dir / "history.csv", index=False)
 
@@ -354,6 +389,13 @@ def train(cfg) -> dict[str, Any]:
             early_counter = 0
         else:
             early_counter += 1
+        ema_improved = (
+            val_ema_metrics is not None
+            and val_ema_metrics["macro_f1"] > best_ema_metric
+        )
+        if ema_improved and val_ema_metrics is not None:
+            best_ema_metric = val_ema_metrics["macro_f1"]
+            best_ema_epoch = epoch
         metadata_state = data.metadata_preprocessor.state_dict() if data.metadata_preprocessor else None
         state = {
             "epoch": epoch,
@@ -375,10 +417,26 @@ def train(cfg) -> dict[str, Any]:
             "vit_config": model.image_encoder.vit.config.to_dict() if cfg.model.backbone == 'skelex' else None,
             'train_batches': len(data.loaders['train']),
         }
+        if ema is not None:
+            state.update(
+                ema_state=ema.model.state_dict(),
+                ema_updates=ema.num_updates,
+                best_ema_epoch=best_ema_epoch,
+                best_ema_val_macro_f1=best_ema_metric,
+                val_ema_metrics=val_ema_metrics,
+            )
         if model.architecture == 'kb_multitask':
             state['multitask_hashes'] = _multitask_hashes(cfg)
         if improved:
             save_checkpoint(run_dir / "best.pt", state)
+        if ema_improved and ema is not None and val_ema_metrics is not None:
+            save_checkpoint(run_dir / "best_ema.pt", {
+                **state,
+                "model_state": ema.model.state_dict(),
+                "val_metrics": val_ema_metrics,
+                "best_val_macro_f1": best_ema_metric,
+                "best_epoch": best_ema_epoch,
+            })
         if cfg.train.recipe == 'densenet':
             scheduler.step()
         state["scheduler_state"] = scheduler.state_dict()
@@ -396,6 +454,11 @@ def train(cfg) -> dict[str, Any]:
         "epochs_ran": len(history),
         "stopped_early": stopped_early,
     }
+    if ema is not None:
+        result.update(
+            best_ema_epoch=best_ema_epoch,
+            best_ema_val_macro_f1=best_ema_metric,
+        )
     used_files = ["splits_csv"]
     if cfg.get_path('model.architecture', 'legacy') in {'image_text_concat', 'kb_multitask'} or (
         cfg.get_path('model.architecture', 'legacy') == 'pg' and cfg.get_path('model.pg_use_text', True)):

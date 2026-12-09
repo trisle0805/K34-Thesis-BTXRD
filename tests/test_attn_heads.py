@@ -16,7 +16,9 @@ from btxrd.models.kb_multitask import (
     JointFixedQueryAttention, PropositionBranch, multitask_loss,
 )
 from btxrd.models.model import BTXRDModel
-from btxrd.models.proposition_guided import TokenAttentionHead
+from btxrd.models.proposition_guided import (
+    CSRAImageTextConcat, ECAGapImageTextConcat, ImageTextConcat, TokenAttentionHead,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPLORE = (
@@ -155,10 +157,14 @@ def test_old_checkpoint_config_defaults(config_overrides):
     cfg = load_config(ROOT / 'configs/cv/k0_densenet169_imgtxt.yaml',
                       config_overrides(), require_training_assets=False).to_dict()
     cfg['model'].pop('fusion')
+    cfg['model'].pop('csra')
     cfg['model'].pop('evidence_kv')
+    cfg['train'].pop('ema')
     migrated = migrate_config(cfg)
     assert migrated['model']['fusion'] == 'concat_pool'
+    assert migrated['model']['csra'] == {'lam': 0.1, 'temperature': 1.0}
     assert migrated['model']['evidence_kv'] == 'separate'
+    assert migrated['train']['ema'] == {'enabled': False, 'decay': 0.999}
     assert Config(migrated).model.fusion == 'concat_pool'
 
 
@@ -211,3 +217,100 @@ def test_joint_aux_image_only_masks_text_and_gradients(config_overrides, tmp_pat
     for name in ('m1a_densenet169_kbmt_attn', 'm1b_densenet169_kbmt_jointkv'):
         cfg = _load_explore('mimic9', name, config_overrides, tmp_path)
         assert cfg.model.aux_image_only is True
+
+
+def test_csra_zero_lambda_matches_concat():
+    torch.manual_seed(7)
+    concat = ImageTextConcat().eval()
+    csra = CSRAImageTextConcat(lam=0.).eval()
+    csra.load_state_dict(concat.state_dict())
+    image = torch.randn(2, 49, 1664)
+    tokens = torch.randn(2, 4, 768)
+    mask = torch.tensor([[True, True, False, False]] * 2)
+    with torch.no_grad():
+        expected = concat(image.mean(1), tokens, mask)['logits']
+        output = csra(image, tokens, mask)
+    assert torch.allclose(output['logits'], expected)
+    assert output['diag_attn'].shape == (2, 8, 49)
+
+
+@pytest.mark.parametrize('tokens', [49, 144])
+def test_csra_shapes_at_protocol_resolutions(tokens):
+    head = CSRAImageTextConcat()
+    output = head(
+        torch.randn(2, tokens, 1664),
+        torch.randn(2, 4, 768),
+        torch.ones(2, 4, dtype=torch.bool),
+    )
+    assert output['logits'].shape == (2, 8)
+    assert output['diag_attn'].shape == (2, 8, tokens)
+    assert torch.allclose(output['diag_attn'].sum(-1), torch.ones(2, 8), atol=1e-6)
+
+
+def test_eca_gap_shape_and_parameter_delta():
+    baseline = ImageTextConcat()
+    eca = ECAGapImageTextConcat()
+    output = eca(
+        torch.randn(2, 1664),
+        torch.randn(2, 4, 768),
+        torch.ones(2, 4, dtype=torch.bool),
+    )
+    assert output['logits'].shape == (2, 8)
+    assert (sum(p.numel() for p in eca.parameters())
+            == sum(p.numel() for p in baseline.parameters()) + 5)
+
+
+@pytest.mark.parametrize(
+    'name', ['k0c_densenet169_csra', 'k0e_densenet169_eca'])
+def test_new_head_parameter_counts(name, config_overrides, monkeypatch):
+    from test_integration import TinyImageEncoder
+
+    monkeypatch.setattr('btxrd.models.model.DenseNet169Encoder', TinyImageEncoder)
+    base = BTXRDModel(
+        load_config(ROOT / 'configs/cv/k0_densenet169_imgtxt.yaml', config_overrides()),
+        pretrained=False,
+    )
+    model = BTXRDModel(
+        load_config(ROOT / f'configs/cv/explore/{name}.yaml', config_overrides()),
+        pretrained=False,
+    )
+    delta = 0 if name.endswith('csra') else 5
+    assert (sum(p.numel() for p in model.parameters())
+            == sum(p.numel() for p in base.parameters()) + delta)
+
+
+@pytest.mark.parametrize('name, fusion, size, batch, accum', [
+    ('k0c_densenet169_csra', 'csra', 224, 32, 1),
+    ('m1c_densenet169_kbmt_csra', 'csra', 224, 32, 1),
+    ('k0e_densenet169_eca', 'eca_gap', 224, 32, 1),
+    ('m1e_densenet169_kbmt_eca', 'eca_gap', 224, 32, 1),
+    ('k0r_densenet169_r384', 'concat_pool', 384, 16, 2),
+    ('m1r_densenet169_kbmt_r384', 'concat_pool', 384, 16, 2),
+])
+def test_new_explore_configs(name, fusion, size, batch, accum, config_overrides):
+    path = ROOT / f'configs/cv/explore/{name}.yaml'
+    assert path.read_text(encoding='utf-8').splitlines()[0] == (
+        '# EXPLORE — không dùng cho kết quả luận văn đã khóa')
+    overrides = config_overrides()
+    overrides.pop('data.batch_size')
+    cfg = load_config(path, overrides)
+    assert cfg.model.fusion == fusion
+    assert cfg.data.input_size == size
+    assert cfg.data.batch_size == batch
+    assert cfg.train.grad_accum == accum
+    assert cfg.train.ema.enabled is True
+
+
+@pytest.mark.parametrize('overrides, message', [
+    ({'model.fusion': 'csra', 'model.backbone': 'resnet50'},
+     'requires densenet169'),
+    ({'model.csra.lam': -1}, 'model.csra.lam'),
+    ({'model.csra.temperature': 0}, 'model.csra.temperature'),
+    ({'train.ema.decay': 1}, 'train.ema.decay'),
+])
+def test_explore_numeric_validation(overrides, message, config_overrides):
+    with pytest.raises(ValueError, match=message):
+        load_config(
+            ROOT / 'configs/cv/k0_densenet169_imgtxt.yaml',
+            config_overrides(**overrides),
+        )
