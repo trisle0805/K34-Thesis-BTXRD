@@ -37,7 +37,9 @@ class BTXRDModel(nn.Module):
                 self.pg = PropositionGuided(text_embeddings, class_to_ids, kb_ids,
                     use_text=cfg.get_path('model.pg_use_text', True), pooling=cfg.model.aggregation)
             elif self.architecture in {'image_text_concat', 'kb_multitask'}:
-                from btxrd.models.proposition_guided import CSRAImageTextConcat, ECAGapImageTextConcat
+                from btxrd.models.proposition_guided import (
+                    CSRAImageTextConcat, ECAGapImageTextConcat, KnowledgeCSRAImageTextConcat,
+                )
                 self.fusion = cfg.get_path('model.fusion', 'concat_pool')
                 self.token_attention = self.fusion == 'token_attention'
                 if self.token_attention:
@@ -50,13 +52,19 @@ class BTXRDModel(nn.Module):
                     )
                 elif self.fusion == 'eca_gap':
                     self.concat = ECAGapImageTextConcat(len(spec.class_names))
-                else:
+                elif self.fusion != 'kcsra':
                     self.concat = ImageTextConcat(len(spec.class_names))
                 if self.architecture == 'kb_multitask':
                     from btxrd.models.kb_multitask import PropositionBranch
                     self.proposition_branch = PropositionBranch(text_embeddings, class_to_ids, kb_ids,
                         dataset=spec.name, aux_image_only=cfg.get_path('model.aux_image_only', False),
                         evidence_kv=cfg.get_path('model.evidence_kv', 'separate'))
+                    if self.fusion == 'kcsra':
+                        self.concat = KnowledgeCSRAImageTextConcat(
+                            self.proposition_branch.Q, self.proposition_branch.membership,
+                            lam=cfg.get_path('model.csra.lam', .1),
+                            temperature=cfg.get_path('model.csra.temperature', 1.),
+                        )
             else:
                 raise ValueError('Unknown architecture')
             return
@@ -126,7 +134,7 @@ class BTXRDModel(nn.Module):
             if feature_map.ndim == 4:
                 feature_map = feature_map.flatten(2).transpose(1, 2)
             result = (self.concat(feature_map, text_tokens, text_mask)
-                      if self.fusion in {'token_attention', 'csra'}
+                      if self.fusion in {'token_attention', 'csra', 'kcsra'}
                       else self.concat(z_img, text_tokens, text_mask))
             result.update(self.proposition_branch(feature_map, text_tokens, text_mask))
             return result

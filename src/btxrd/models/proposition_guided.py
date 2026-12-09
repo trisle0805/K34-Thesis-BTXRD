@@ -151,6 +151,35 @@ class CSRAImageTextConcat(ImageTextConcat):
         }
 
 
+class KnowledgeCSRAImageTextConcat(ImageTextConcat):
+    """Class-specific image attention guided by fixed literature queries."""
+    def __init__(self, queries, membership, *, lam: float = .1, temperature: float = 1.):
+        super().__init__(membership.shape[0])
+        n_lit = membership.shape[1]
+        class_queries = torch.stack([
+            queries[:n_lit][row].mean(dim=0) for row in membership
+        ])
+        self.register_buffer('class_queries', class_queries.detach().clone())
+        self.projection = nn.Linear(768, 1664)
+        self.lam = lam
+        self.temperature = temperature
+
+    def forward(self, image_tokens, tokens, mask):
+        validate_text(tokens, mask)
+        if (image_tokens.ndim != 3 or image_tokens.shape[-1] != 1664
+                or image_tokens.shape[0] != tokens.shape[0]):
+            raise ValueError('Image tokens must have shape BxNx1664 and match the patient batch')
+        base = super().forward(image_tokens.mean(dim=1), tokens, mask)['logits']
+        query = self.projection(self.class_queries)
+        guidance = torch.einsum('cd,bnd->bcn', query, image_tokens) / (1664 ** .5)
+        attention = (self.temperature * guidance).softmax(dim=-1)
+        scores = torch.einsum('cd,bnd->bcn', self.classifier.weight[:, :1664], image_tokens)
+        return {
+            'logits': base + self.lam * (attention * scores).sum(dim=-1),
+            'diag_attn': attention,
+        }
+
+
 class ECAGapImageTextConcat(ImageTextConcat):
     """ECA channel gating applied after global average pooling."""
     def __init__(self, num_classes: int = 8, kernel_size: int = 5):

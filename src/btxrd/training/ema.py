@@ -26,7 +26,10 @@ class ModelEMA:
         model_state = model.state_dict()
         for name, ema_value in self.model.state_dict().items():
             value = model_state[name].detach()
-            if ema_value.is_floating_point():
+            if (getattr(self.model, 'fusion', None) == 'kcsra'
+                    and name in {'proposition_branch.Q', 'concat.class_queries'}):
+                ema_value.copy_(value)
+            elif ema_value.is_floating_point():
                 ema_value.mul_(decay).add_(value, alpha=1 - decay)
             else:
                 ema_value.copy_(value)

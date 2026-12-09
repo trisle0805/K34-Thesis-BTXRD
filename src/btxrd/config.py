@@ -178,11 +178,13 @@ def validate_config(data: dict[str, Any], schema: dict[str, Any] | None = None, 
         raise ValueError('Invalid model.architecture')
     fusion = data['model'].get('fusion', 'concat_pool')
     evidence_kv = data['model'].get('evidence_kv', 'separate')
-    if fusion not in {'concat_pool', 'token_attention', 'csra', 'eca_gap'}:
-        raise ValueError("model.fusion must be 'concat_pool', 'token_attention', 'csra', or 'eca_gap'")
+    if fusion not in {'concat_pool', 'token_attention', 'csra', 'eca_gap', 'kcsra'}:
+        raise ValueError("model.fusion must be 'concat_pool', 'token_attention', 'csra', 'eca_gap', or 'kcsra'")
+    if fusion == 'kcsra' and architecture != 'kb_multitask':
+        raise ValueError('model.fusion kcsra requires kb_multitask')
     if architecture not in {'image_text_concat', 'kb_multitask'} and fusion != 'concat_pool':
         raise ValueError(f'model.fusion {fusion} requires image_text_concat or kb_multitask')
-    if fusion in {'csra', 'eca_gap'} and data['model']['backbone'] != 'densenet169':
+    if fusion in {'csra', 'eca_gap', 'kcsra'} and data['model']['backbone'] != 'densenet169':
         raise ValueError(f'model.fusion {fusion} requires densenet169')
     csra = data['model'].get('csra', {'lam': 0.1, 'temperature': 1.0})
     _require_positive('model.csra.lam', csra['lam'], allow_zero=True)

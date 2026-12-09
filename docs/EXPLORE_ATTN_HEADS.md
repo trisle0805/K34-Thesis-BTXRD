@@ -156,3 +156,21 @@ Sáu config trong `configs/cv/explore/`:
 
 Tất cả sáu config bật EMA. Hai config `r384` giữ nguyên đầu concat. Query nhánh mệnh đề lưu dưới dạng buffer, không tính
 trong bảng tham số huấn luyện được.
+
+## Knowledge-guided CSRA (M1k)
+
+`configs/cv/explore/m1k_densenet169_kbmt_kcsra.yaml` bật
+`model.fusion: kcsra` và EMA cho M1; không dùng cho kết quả luận văn đã khóa.
+Tùy chọn này chỉ hỗ trợ `kb_multitask` với DenseNet-169, mặc định tắt.
+
+Mỗi query lớp là trung bình các embedding mệnh đề văn liệu thuộc lớp đó từ
+`proposition_branch.Q`, lưu dưới dạng buffer cố định. Do dùng cùng Q với
+nhánh mệnh đề, query cũng thay đổi khi đặt `knowledge.embedding_permutation_seed`.
+Khi bật EMA cho KCSRA, hai buffer query được sao chép chính xác thay vì lấy
+trung bình, để giữ cố định và bảo đảm checkpoint tải lại được.
+Một Linear học được chiếu query từ 768 sang 1664 chiều để xác định attention
+trên token ảnh; trọng số ảnh của classifier concat chấm điểm các token đó.
+Logit cuối là logit concat cộng attention residual, điều chỉnh bởi
+`model.csra.lam` (mặc định 0.1) và `model.csra.temperature` (mặc định 1.0).
+Đầu xuất thêm `diag_attn` có kích thước batch × lớp × số token ảnh.
+So với M1, đầu này thêm đúng 1.279.616 tham số học được.

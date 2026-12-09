@@ -1,0 +1,7 @@
+# EXPLORE — không dùng cho kết quả luận văn đã khóa
+base: ../m1_densenet169_kbmt.yaml
+model:
+  fusion: kcsra
+train:
+  ema:
+    enabled: true

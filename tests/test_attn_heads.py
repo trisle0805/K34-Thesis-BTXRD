@@ -17,7 +17,8 @@ from btxrd.models.kb_multitask import (
 )
 from btxrd.models.model import BTXRDModel
 from btxrd.models.proposition_guided import (
-    CSRAImageTextConcat, ECAGapImageTextConcat, ImageTextConcat, TokenAttentionHead,
+    CSRAImageTextConcat, ECAGapImageTextConcat, ImageTextConcat,
+    KnowledgeCSRAImageTextConcat, TokenAttentionHead,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -314,3 +315,117 @@ def test_explore_numeric_validation(overrides, message, config_overrides):
             ROOT / 'configs/cv/k0_densenet169_imgtxt.yaml',
             config_overrides(**overrides),
         )
+
+
+@pytest.mark.parametrize('num_tokens', [49, 144])
+def test_kcsra_attention_and_logits(num_tokens):
+    _, queries, ids, mapping = _inputs('btxrd')
+    branch = PropositionBranch(queries, mapping, ids)
+    head = KnowledgeCSRAImageTextConcat(
+        branch.Q, branch.membership, lam=.3, temperature=1.7)
+    image = torch.randn(2, num_tokens, 1664)
+    tokens = torch.randn(2, 4, 768)
+    mask = torch.tensor([[True, True, False, False], [True, True, True, False]])
+    result = head(image, tokens, mask)
+    expected_queries = torch.stack([
+        branch.Q[:branch.n_lit][row].mean(0) for row in branch.membership
+    ])
+    assert torch.equal(head.class_queries, expected_queries)
+    assert dict(head.named_buffers())['class_queries'] is head.class_queries
+    assert not head.class_queries.requires_grad
+    assert all(parameter is not head.class_queries for parameter in head.parameters())
+    guidance = torch.einsum('cd,bnd->bcn', head.projection(expected_queries), image) / (1664 ** .5)
+    expected_attn = (1.7 * guidance).softmax(-1)
+    scores = torch.einsum('cd,bnd->bcn', head.classifier.weight[:, :1664], image)
+    base = ImageTextConcat.forward(head, image.mean(1), tokens, mask)['logits']
+    assert result['diag_attn'].shape == (2, 8, num_tokens)
+    assert result['logits'].shape == (2, 8)
+    assert torch.allclose(result['diag_attn'], expected_attn)
+    assert torch.allclose(result['diag_attn'].sum(-1), torch.ones(2, 8), atol=1e-6)
+    assert torch.allclose(result['logits'], base + .3 * (expected_attn * scores).sum(-1))
+    result['logits'].sum().backward()
+    assert head.projection.weight.grad is not None
+    assert head.projection.weight.grad.count_nonzero() > 0
+
+
+def test_kcsra_zero_lambda_matches_concat():
+    _, queries, ids, mapping = _inputs('btxrd')
+    branch = PropositionBranch(queries, mapping, ids)
+    concat = ImageTextConcat().eval()
+    head = KnowledgeCSRAImageTextConcat(branch.Q, branch.membership, lam=0.).eval()
+    head.text.load_state_dict(concat.text.state_dict())
+    head.classifier.load_state_dict(concat.classifier.state_dict())
+    image = torch.randn(2, 49, 1664)
+    tokens = torch.randn(2, 4, 768)
+    mask = torch.tensor([[True, True, False, False]] * 2)
+    with torch.no_grad():
+        expected = concat(image.mean(1), tokens, mask)['logits']
+        actual = head(image, tokens, mask)['logits']
+    assert torch.equal(actual, expected)
+
+
+def test_kcsra_model_config_and_parameter_delta(config_overrides, monkeypatch):
+    from btxrd.training.ema import ModelEMA
+    from test_integration import TinyImageEncoder
+
+    monkeypatch.setattr('btxrd.models.model.DenseNet169Encoder', TinyImageEncoder)
+    _, queries, ids, mapping = _inputs('btxrd')
+    base_cfg = load_config(ROOT / 'configs/cv/m1_densenet169_kbmt.yaml', config_overrides())
+    path = ROOT / 'configs/cv/explore/m1k_densenet169_kbmt_kcsra.yaml'
+    assert path.read_text(encoding='utf-8').splitlines()[0] == (
+        '# EXPLORE — không dùng cho kết quả luận văn đã khóa')
+    cfg = load_config(path, config_overrides())
+    assert cfg.model.fusion == 'kcsra' and cfg.train.ema.enabled
+    base = BTXRDModel(base_cfg, queries, mapping, ids, pretrained=False)
+    model = BTXRDModel(cfg, queries, mapping, ids, pretrained=False)
+    assert (sum(p.numel() for p in model.parameters())
+            == sum(p.numel() for p in base.parameters()) + 768 * 1664 + 1664)
+    image = torch.randn(2, 3, 32, 32)
+    tokens = torch.randn(2, 4, 768)
+    mask = torch.ones(2, 4, dtype=torch.bool)
+    output = model(image, text_tokens=tokens, text_mask=mask)
+    assert output['diag_attn'].shape == (2, 8, 49)
+    output['logits'].sum().backward()
+    assert model.image_encoder.channel_scale.grad.count_nonzero() > 0
+    restored = BTXRDModel(cfg, queries, mapping, ids, pretrained=False)
+    restored.load_state_dict(model.state_dict())
+    assert torch.equal(restored.concat.class_queries, model.concat.class_queries)
+    ema = ModelEMA(model, .999)
+    for _ in range(5):
+        ema.update(model)
+    assert torch.equal(ema.model.proposition_branch.Q, model.proposition_branch.Q)
+    assert torch.equal(ema.model.concat.class_queries, model.concat.class_queries)
+    restored.load_state_dict(ema.model.state_dict())
+
+
+@pytest.mark.parametrize('base, overrides, message', [
+    ('k0_densenet169_imgtxt', {'model.fusion': 'kcsra'}, 'requires kb_multitask'),
+    ('b0_densenet169', {'model.fusion': 'kcsra'}, 'requires kb_multitask'),
+    ('m1_densenet169_kbmt', {'model.fusion': 'kcsra', 'model.backbone': 'resnet50'},
+     'requires densenet169'),
+])
+def test_kcsra_validation(base, overrides, message, config_overrides):
+    with pytest.raises(ValueError, match=message):
+        load_config(ROOT / f'configs/cv/{base}.yaml', config_overrides(**overrides))
+
+
+def test_kcsra_queries_follow_configured_permutation(config_overrides, monkeypatch):
+    from btxrd.training.trainer import _build_model_inputs
+    from test_integration import TinyImageEncoder
+
+    monkeypatch.setattr('btxrd.models.model.DenseNet169Encoder', TinyImageEncoder)
+    monkeypatch.setattr('btxrd.data.locations.load_location_embeddings',
+                        lambda *args, **kwargs: torch.randn(15, 768))
+    path = ROOT / 'configs/cv/explore/m1k_densenet169_kbmt_kcsra.yaml'
+    models = []
+    for seed in (None, 17):
+        cfg = load_config(path, config_overrides(**{'knowledge.embedding_permutation_seed': seed}))
+        queries, ids, mapping, _ = _build_model_inputs(cfg)
+        models.append(BTXRDModel(cfg, queries, mapping, ids, pretrained=False))
+    original, shuffled = models
+    assert torch.equal(original.proposition_branch.membership, shuffled.proposition_branch.membership)
+    assert not torch.equal(original.concat.class_queries, shuffled.concat.class_queries)
+    for model in models:
+        branch = model.proposition_branch
+        expected = torch.stack([branch.Q[:branch.n_lit][row].mean(0) for row in branch.membership])
+        assert torch.equal(model.concat.class_queries, expected)
