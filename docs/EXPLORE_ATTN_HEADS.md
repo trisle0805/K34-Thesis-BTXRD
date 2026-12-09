@@ -139,9 +139,9 @@ Ba cờ mới đều mặc định tắt để không ảnh hưởng B0, K0, M1�
 - `model.fusion: eca_gap`: ECA một chiều trước head concat. Với cổng hằng số
   theo kênh, thao tác tương đương áp dụng ECA sau GAP; chỉ thêm 5 trọng số
   kernel.
-- `train.ema.enabled: true`: theo dõi EMA của mọi tensor float trong
-  `state_dict`, thêm `best_ema.pt` và cột `val_ema_*` nhưng không đổi tối ưu
-  hoặc `best.pt`.
+- `train.ema.enabled: true`: theo dõi EMA của các parameter và `running_mean`,
+  `running_var` của BatchNorm; sao chép trực tiếp các buffer khác. Thêm
+  `best_ema.pt` và cột `val_ema_*` nhưng không đổi tối ưu hoặc `best.pt`.
 
 Sáu config trong `configs/cv/explore/`:
 
@@ -166,8 +166,9 @@ Tùy chọn này chỉ hỗ trợ `kb_multitask` với DenseNet-169, mặc đị
 Mỗi query lớp là trung bình các embedding mệnh đề văn liệu thuộc lớp đó từ
 `proposition_branch.Q`, lưu dưới dạng buffer cố định. Do dùng cùng Q với
 nhánh mệnh đề, query cũng thay đổi khi đặt `knowledge.embedding_permutation_seed`.
-Khi bật EMA cho KCSRA, hai buffer query được sao chép chính xác thay vì lấy
-trung bình, để giữ cố định và bảo đảm checkpoint tải lại được.
+Với EMA, các buffer query của mọi mô hình được sao chép chính xác để giữ cố
+định và bảo đảm checkpoint tải lại được. Checkpoint EMA đã lưu trước bản sửa
+có thể vẫn chứa query bị lệch; bản sửa không tự thay đổi các file cũ.
 Một Linear học được chiếu query từ 768 sang 1664 chiều để xác định attention
 trên token ảnh; trọng số ảnh của classifier concat chấm điểm các token đó.
 Logit cuối là logit concat cộng attention residual, điều chỉnh bởi
